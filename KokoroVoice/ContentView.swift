@@ -227,7 +227,7 @@ struct VoiceRow: View {
             .labelsHidden()
             .toggleStyle(.switch)
             .disabled(true)
-            .help("All packaged voices are registered with macOS")
+            .help("Fixed catalogue: packaged voices are offered to macOS; availability is controlled by the system")
         }
         .padding(.vertical, 4)
     }

@@ -226,6 +226,8 @@ public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit,
                 .filter { Constants.packagedVoiceIds.contains($0.id) }
                 .map { VoiceConfiguration(from: $0, isEnabled: true) }
 
+            let ids = voicesToReturn.map { $0.id }.joined(separator: ",")
+            logger.notice("Provider catalogue: \(voicesToReturn.count) voices: \(ids, privacy: .public)")
             return voicesToReturn.map { config in
                 AVSpeechSynthesisProviderVoice(
                     name: config.displayName,
@@ -274,14 +276,16 @@ public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit,
         // Copy segments to ensure Sendable safety (SynthesisSegment is Equatable/value type)
         let segmentsCopy = segments
 
-        // Start synthesis task
-        let task = Task { @Sendable [weak self] in
+        // Experimental bounded prebuffer on the request thread, never the render thread.
+        let firstChunk = DispatchSemaphore(value: 0)
+        let task = Task.detached(priority: .userInitiated) { @Sendable [weak self] in
+            defer { firstChunk.signal() }
             guard let self = self else { return }
             do {
                 try await self.loadModel()
                 try Task.checkCancellation()
                 self.logger.notice("Synthesizing voice \(voiceId, privacy: .public)")
-                await self.synthesizeSegmentsStreaming(segmentsCopy, voiceId: voiceId, into: buffer)
+                await self.synthesizeSegmentsStreaming(segmentsCopy, voiceId: voiceId, into: buffer, firstChunk: firstChunk)
             } catch is CancellationError {
                 buffer.reset()
             } catch {
@@ -290,16 +294,26 @@ public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit,
             }
         }
         currentSynthesisTask = task
+        let ready = firstChunk.wait(timeout: .now() + 3) == .success
+        logger.notice("Request prebuffer ready: \(ready)")
     }
 
     /// Synthesize segments into streaming buffer
     private func synthesizeSegmentsStreaming(
         _ segments: [SSMLParser.SynthesisSegment],
         voiceId: String,
-        into buffer: StreamingAudioBuffer
+        into buffer: StreamingAudioBuffer,
+        firstChunk: DispatchSemaphore
     ) async {
         do {
             var segmentCount = 0
+            var signalled = false
+            func signalFirstChunk() {
+                if !signalled {
+                    signalled = true
+                    firstChunk.signal()
+                }
+            }
 
             for segment in segments {
                 // Check SSML segment limit (DoS protection)
@@ -324,6 +338,7 @@ public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit,
 
                     let shouldContinue = await buffer.enqueue(.silence(frameCount: silenceFrames))
                     if !shouldContinue { return } // Buffer was reset
+                    signalFirstChunk()
                 }
 
                 // Skip empty text
@@ -357,12 +372,14 @@ public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit,
                         let chunk = Array(validated[offset..<end])
                         let shouldContinue = await buffer.enqueue(.audio(chunk))
                         if !shouldContinue { return } // Buffer was reset
+                        signalFirstChunk()
                         offset = end
                     }
                 } else {
                     // Normal case: enqueue as single chunk
                     let shouldContinue = await buffer.enqueue(.audio(validated))
                     if !shouldContinue { return } // Buffer was reset
+                    signalFirstChunk()
                 }
             }
 
@@ -441,10 +458,7 @@ public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit,
         actionFlags: UnsafeMutablePointer<AudioUnitRenderActionFlags>
     ) -> OSStatus {
         // Wait for minimum buffer before starting playback
-        guard buffer.hasMinimumBuffer else {
-            vDSP_vclr(output, 1, vDSP_Length(frameCount))
-            return noErr
-        }
+        // Consume available frames without repeatedly imposing a startup threshold.
 
         // Read frames from streaming buffer (never blocks)
         let result = buffer.readFrames(into: output, count: frameCount)
@@ -471,7 +485,7 @@ public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit,
 
         // Signal completion when synthesis done AND buffer empty
         if result.isComplete {
-            actionFlags.pointee = .offlineUnitRenderAction_Complete
+            actionFlags.pointee.insert(.offlineUnitRenderAction_Complete)
 
             if result.hadError {
                 print("KokoroSynthesisAudioUnit: Completed with synthesis error")
@@ -480,7 +494,9 @@ public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit,
             }
 
             // Clean up reference
-            self.activeStreamingBuffer = nil
+            withStateLock {
+                if _activeStreamingBuffer === buffer { _activeStreamingBuffer = nil }
+            }
         }
 
         return noErr
@@ -501,7 +517,7 @@ public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit,
         // Check if synthesis completed with empty result
         if completedEmpty {
             vDSP_vclr(output, 1, vDSP_Length(frameCount))
-            actionFlags.pointee = .offlineUnitRenderAction_Complete
+            actionFlags.pointee.insert(.offlineUnitRenderAction_Complete)
             withStateLock { _legacySynthesisCompletedEmpty = false }
             print("KokoroSynthesisAudioUnit: Empty synthesis complete (legacy)")
             return noErr
@@ -546,7 +562,7 @@ public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit,
         }
 
         if isComplete {
-            actionFlags.pointee = .offlineUnitRenderAction_Complete
+            actionFlags.pointee.insert(.offlineUnitRenderAction_Complete)
             print("KokoroSynthesisAudioUnit: Playback complete (legacy)")
         }
 

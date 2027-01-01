@@ -1,3 +1,4 @@
+
 workflows:
   kokoro-macos:
     name: Build KokoroVoice DMG
@@ -10,24 +11,92 @@ workflows:
     scripts:
       - name: Check build environment
         script: |
-          uname -m
+          set -euo pipefail
           sw_vers
+          uname -m
           xcodebuild -version
           swift --version
 
       - name: Install dependencies
         script: |
+          set -euo pipefail
           if ! command -v xcodegen >/dev/null 2>&1; then
             brew install xcodegen
           fi
 
+      - name: Install Metal Toolchain
+        script: |
+          set -euo pipefail
+          xcodebuild -downloadComponent MetalToolchain
+          xcrun --find metal
+          xcrun metal --version
+
+      - name: Download and verify Kokoro models
+        script: |
+          set -euo pipefail
+          bash scripts/download-models.sh
+          du -sh Resources
+
       - name: Build KokoroVoice DMG
         script: |
+          set -euo pipefail
           make dist
 
-      - name: Verify installer exists
+      - name: Validate compiled application
         script: |
-          ls -lh ./*.dmg
+          set -euo pipefail
+
+          APP="dist/KokoroVoice.app"
+
+          test -d "$APP"
+          test -f "$APP/Contents/Info.plist"
+
+          EXECUTABLE=$(/usr/libexec/PlistBuddy \
+            -c "Print :CFBundleExecutable" \
+            "$APP/Contents/Info.plist")
+
+          test -x "$APP/Contents/MacOS/$EXECUTABLE"
+
+          file "$APP/Contents/MacOS/$EXECUTABLE"
+
+          EXTENSION=$(find "$APP/Contents/PlugIns" \
+            -name "*.appex" -type d -print -quit)
+
+          test -n "$EXTENSION"
+          test -f "$EXTENSION/Contents/Info.plist"
+
+          EXT_EXEC=$(/usr/libexec/PlistBuddy \
+            -c "Print :CFBundleExecutable" \
+            "$EXTENSION/Contents/Info.plist")
+
+          test -x "$EXTENSION/Contents/MacOS/$EXT_EXEC"
+
+          file "$EXTENSION/Contents/MacOS/$EXT_EXEC"
+
+          MODEL="$APP/Contents/Resources/kokoro-v1_0.safetensors"
+          DANIEL="$APP/Contents/Resources/voices/bm_daniel.safetensors"
+
+          echo "4e9ecdf03b8b6cf906070390237feda473dc13327cb8d56a43deaa374c02acd8  $MODEL" | shasum -a 256 -c
+
+          echo "b195dec592ee024f57ddc5bf481464596082ba60998a2a295eba90bfc1064f4b  $DANIEL" | shasum -a 256 -c
+
+          du -sh "$APP"
+
+          echo "APPLICATION VALIDATION PASSED"
+
+      - name: Verify DMG
+        script: |
+          set -euo pipefail
+
+          DMG=$(find . -maxdepth 1 -name "*.dmg" -print -quit)
+
+          test -n "$DMG"
+          test -f "$DMG"
+
+          hdiutil verify "$DMG"
+          ls -lh "$DMG"
+
+          echo "DMG VERIFICATION PASSED"
 
     artifacts:
       - "*.dmg"

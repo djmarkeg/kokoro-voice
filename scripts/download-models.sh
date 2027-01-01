@@ -118,7 +118,7 @@ download_file \
     "$RESOURCES_DIR/config.json" \
     ""
 
-if ! plutil -lint "$RESOURCES_DIR/config.json" >/dev/null 2>&1; then
+if ! python3 -m json.tool "$RESOURCES_DIR/config.json" >/dev/null; then
     echo "ERROR: Invalid model configuration" >&2
     exit 1
 fi

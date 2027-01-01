@@ -1,0 +1,35 @@
+name: Build KokoroVoice DMG
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Check environment
+        run: |
+          uname -m
+          xcodebuild -version
+
+      - name: Install dependencies
+        run: brew install xcodegen
+
+      - name: Build KokoroVoice DMG
+        run: make dist
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: KokoroVoice-macOS
+          path: "*.dmg"
+          if-no-files-found: error
+          retention-days: 30

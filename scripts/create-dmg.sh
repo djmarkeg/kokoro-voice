@@ -47,69 +47,12 @@ echo "Preparing DMG contents..."
 # Copy app
 cp -R "$DIST_DIR/KokoroVoice.app" "$DMG_TEMP/"
 
-# Copy installer script
-cp "$DIST_DIR/install.sh" "$DMG_TEMP/"
-chmod +x "$DMG_TEMP/install.sh"
-
-# Copy download script (in case models aren't bundled)
-cp "$DIST_DIR/download-models.sh" "$DMG_TEMP/"
-chmod +x "$DMG_TEMP/download-models.sh"
-
-# Create README for the DMG
-cat > "$DMG_TEMP/README.txt" << 'EOF'
-KokoroVoice - Neural TTS for macOS
-==================================
-
-KokoroVoice provides high-quality neural text-to-speech voices
-for macOS using the Kokoro TTS model.
-
-INSTALLATION
-------------
-
-Option 1: Easy Install (Recommended)
-  1. Open Terminal
-  2. Drag install.sh into the Terminal window
-  3. Press Enter and follow the prompts
-
-Option 2: Manual Install
-  1. Drag KokoroVoice.app to your Applications folder
-  2. Right-click the app and select "Open" (bypasses Gatekeeper)
-  3. Go to System Settings > Privacy & Security
-  4. Click "Open Anyway" if prompted
-
-FIRST RUN
----------
-
-1. Launch KokoroVoice from Applications
-2. Wait for the model to load (may take 30-60 seconds first time)
-3. Enable voices in System Settings > Accessibility > Spoken Content
-
-REQUIREMENTS
-------------
-
-- macOS 15.0 (Sequoia) or later
-- Apple Silicon (M1/M2/M3/M4)
-- ~500MB disk space
-
-TROUBLESHOOTING
----------------
-
-If voices don't appear in System Settings:
-  - Log out and log back in
-  - Or run in Terminal: sudo killall -9 speechsynthesisd
-
-For more help, visit:
-https://github.com/YOUR_USERNAME/kokorovoice
-
-LICENSE
--------
-
-This software uses the Kokoro TTS model.
-See the included LICENSE file for details.
-EOF
-
-# Create Applications symlink for drag-and-drop install
-ln -s /Applications "$DMG_TEMP/Applications"
+# Finder-launchable scripts; no manual command entry required.
+cp "$DIST_DIR/install.sh" "$DMG_TEMP/Install KokoroVoice.command"
+cp "$SCRIPT_DIR/uninstall.sh" "$DMG_TEMP/Uninstall KokoroVoice.command"
+chmod +x "$DMG_TEMP/"*.command
+cp "$PROJECT_DIR/INSTALL.md" "$DMG_TEMP/START HERE.txt"
+cp "$PROJECT_DIR/LICENSE" "$DMG_TEMP/LICENSE.txt"
 
 # Check model size to set appropriate DMG size
 MODEL_SIZE=0
@@ -145,21 +88,4 @@ echo ""
 echo "  File: $DMG_PATH"
 echo "  Size: $FINAL_SIZE"
 echo ""
-echo "The DMG contains:"
-echo "  - KokoroVoice.app"
-echo "  - install.sh (easy installer)"
-echo "  - download-models.sh (if models not bundled)"
-echo "  - README.txt"
-echo "  - Applications shortcut"
-
-# Check if models are included
-if [ -f "$DIST_DIR/KokoroVoice.app/Contents/Resources/kokoro-v1_0.safetensors" ]; then
-    echo ""
-    echo "Note: Model files are included in the app bundle."
-else
-    echo ""
-    echo "Note: Model files are NOT included."
-    echo "Users will need to run download-models.sh after installation."
-fi
-
-echo ""
+echo "The DMG contains the app, install/uninstall launchers, instructions and licence."

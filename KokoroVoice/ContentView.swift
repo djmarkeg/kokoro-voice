@@ -91,7 +91,7 @@ struct ContentView: View {
                 Button {
                     if voiceManager.isSpeaking {
                         voiceManager.stopSpeaking()
-                    } else if let selectedVoice = voiceManager.enabledVoices.first {
+                    } else if let selectedVoice = voiceManager.voices.first(where: { $0.id == voiceManager.selectedVoiceId }) ?? voiceManager.voices.first(where: { $0.id == "bm_daniel" }) ?? voiceManager.voices.first {
                         voiceManager.testVoice(selectedVoice, text: testText)
                     }
                 } label: {
@@ -99,11 +99,11 @@ struct ContentView: View {
                         .frame(width: 44, height: 44)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(voiceManager.enabledVoices.isEmpty)
+                .disabled(voiceManager.voices.isEmpty)
             }
 
-            if voiceManager.enabledVoices.isEmpty {
-                Text("Enable at least one voice to test.")
+            if voiceManager.voices.isEmpty {
+                Text("No packaged voices found.")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
@@ -117,9 +117,9 @@ struct ContentView: View {
     private var statusView: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Enabled Voices:")
+                Text("Packaged Voices:")
                 Spacer()
-                Text("\(voiceManager.enabledVoices.count) of \(voiceManager.voices.count)")
+                Text("\(voiceManager.voices.count)")
                     .foregroundColor(.secondary)
             }
 
@@ -130,7 +130,7 @@ struct ContentView: View {
                     .foregroundColor(voiceManager.modelStatus.isReady ? .green : .secondary)
             }
 
-            Text("Enable voices above to make them available in System Settings → Accessibility → Spoken Content.")
+            Text("All packaged voices are offered to macOS. Select your system voice in Accessibility → Read & Speak.")
                 .font(.caption)
                 .foregroundColor(.secondary)
         }
@@ -219,15 +219,7 @@ struct VoiceRow: View {
             .buttonStyle(.borderless)
             .help("Test this voice")
 
-            // Enable toggle
-            Toggle("", isOn: Binding(
-                get: { voice.isEnabled },
-                set: { _ in voiceManager.toggleVoice(voice) }
-            ))
-            .labelsHidden()
-            .toggleStyle(.switch)
-            .disabled(true)
-            .help("Fixed catalogue: packaged voices are offered to macOS; availability is controlled by the system")
+
         }
         .padding(.vertical, 4)
     }
@@ -260,19 +252,19 @@ struct SettingsView: View {
                         .font(.subheadline)
 
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("1. Enable at least one voice above")
-                        Text("2. Wait 30 seconds for registration")
-                        Text("3. Restart this app")
-                        Text("4. Check System Settings → Accessibility → Spoken Content")
+                        Text("1. Confirm installation using the installer")
+                        Text("2. Reopen System Settings")
+                        Text("3. Log out and back in if necessary")
+                        Text("4. Check System Settings → Accessibility → Read & Speak")
                     }
                     .font(.caption)
                     .foregroundColor(.secondary)
                 }
 
                 Section {
-                    Button("Open Spoken Content Settings") {
+                    Button("Open Accessibility Settings") {
                         #if os(macOS)
-                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.universalaccess?Accessibility_SpeakingText") {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.universalaccess") {
                             NSWorkspace.shared.open(url)
                         }
                         #endif

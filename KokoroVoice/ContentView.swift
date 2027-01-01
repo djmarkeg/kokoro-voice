@@ -142,16 +142,6 @@ struct ContentView: View {
     private var toolbarContent: some ToolbarContent {
         ToolbarItem(placement: .primaryAction) {
             Menu {
-                Button("Enable All") {
-                    voiceManager.enableAllVoices()
-                }
-
-                Button("Disable All") {
-                    voiceManager.disableAllVoices()
-                }
-
-                Divider()
-
                 Button {
                     voiceManager.refreshVoices()
                 } label: {
@@ -236,7 +226,8 @@ struct VoiceRow: View {
             ))
             .labelsHidden()
             .toggleStyle(.switch)
-            .help(voice.isEnabled ? "Disable this voice" : "Enable this voice")
+            .disabled(true)
+            .help("All packaged voices are registered with macOS")
         }
         .padding(.vertical, 4)
     }

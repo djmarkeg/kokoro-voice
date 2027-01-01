@@ -167,7 +167,7 @@ public actor KokoroEngine {
             tts = try KokoroTTS(modelPath: modelFile, g2p: .composite)
 
             // Preload voice embeddings from voices.npz archive
-            try await loadVoiceEmbeddings(from: modelPath)
+            try loadVoiceEmbeddings(from: modelPath)
 
             isLoaded = true
             print("KokoroEngine: Model loaded successfully from \(modelPath.path)")
@@ -186,7 +186,7 @@ public actor KokoroEngine {
     /// 1. Individual .safetensors files in voices/ directory (mlx-community format)
     /// 2. voices.npz archive (Kokoro format)
     /// 3. Individual .npy files in voices/ directory (fallback)
-    private func loadVoiceEmbeddings(from modelPath: URL) async throws {
+    private func loadVoiceEmbeddings(from modelPath: URL) throws {
         let fileManager = FileManager.default
         let voicesPath = modelPath.appendingPathComponent("voices")
 
@@ -295,7 +295,7 @@ public actor KokoroEngine {
         }
 
         // Get voice embedding, fall back to default if not found
-        let effectiveVoiceId = voiceEmbeddings[voiceId] != nil ? voiceId : Constants.defaultVoice
+        let effectiveVoiceId = voiceId
 
         guard let voiceEmbedding = voiceEmbeddings[effectiveVoiceId] else {
             throw KokoroEngineError.voiceNotFound(voiceId)

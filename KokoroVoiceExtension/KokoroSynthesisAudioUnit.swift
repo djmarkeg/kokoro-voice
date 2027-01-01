@@ -46,7 +46,7 @@ public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit,
     )
 
     /// Flag indicating if the model is loaded and ready
-    private var isModelReady = false
+    private let logger = Logger(subsystem: "com.kokorovoice.app.extension", category: "Synthesis")
 
     /// Pending requests queue (for when model isn't ready) - backing storage
     private var _pendingRequests: [AVSpeechSynthesisProviderRequest] = []
@@ -123,10 +123,7 @@ public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit,
         // Validate format for streaming mode
         validateOutputFormat()
 
-        // Load model asynchronously
-        Task {
-            await self.loadModel()
-        }
+        // Load lazily on actual synthesis, not catalogue discovery.
 
         print("KokoroSynthesisAudioUnit: Initialized with format \(outputFormat), streaming=\(useStreamingMode)")
     }
@@ -207,97 +204,17 @@ public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit,
 
     // MARK: - Model Loading
 
-    /// Load the Kokoro TTS model
-    private func loadModel() async {
-        // Find model resources
-        guard let resourceURL = findModelResourceURL() else {
-            print("KokoroSynthesisAudioUnit: Could not find model resources")
-            return
+    private func loadModel() async throws {
+        guard let resourceURL = Bundle(for: type(of: self)).resourceURL else {
+            throw NSError(domain: "KokoroVoice", code: 1, userInfo: [NSLocalizedDescriptionKey: "Extension resources unavailable"])
         }
-
-        do {
-            try await KokoroEngine.shared.loadModel(from: resourceURL)
-            isModelReady = true
-            print("KokoroSynthesisAudioUnit: Model loaded successfully")
-
-            // Process any pending requests
-            await processPendingRequests()
-        } catch {
-            print("KokoroSynthesisAudioUnit: Failed to load model: \(error)")
+        let model = resourceURL.appendingPathComponent("kokoro-v1_0.safetensors")
+        guard FileManager.default.isReadableFile(atPath: model.path) else {
+            throw NSError(domain: "KokoroVoice", code: 2, userInfo: [NSLocalizedDescriptionKey: "Extension model unreadable"])
         }
-    }
-
-    /// Find the URL for model resources
-    private func findModelResourceURL() -> URL? {
-        let fileManager = FileManager.default
-
-        // For extensions embedded in app: navigate from extension bundle to containing app's resources
-        // Extension is at: KokoroVoice.app/Contents/PlugIns/KokoroVoiceExtension.appex
-        // Resources are at: KokoroVoice.app/Contents/Resources/Resources/
-        if let extensionBundle = Bundle(for: type(of: self)).bundleURL as URL? {
-            // Go up from .appex to PlugIns, then to Contents, then to Resources
-            let appContentsURL = extensionBundle
-                .deletingLastPathComponent()  // Remove KokoroVoiceExtension.appex
-                .deletingLastPathComponent()  // Remove PlugIns
-            let appResourcesURL = appContentsURL.appendingPathComponent("Resources/Resources")
-
-            print("KokoroSynthesisAudioUnit: Checking app resources at \(appResourcesURL.path)")
-            if fileManager.fileExists(atPath: appResourcesURL.path) {
-                return appResourcesURL
-            }
-
-            // Also try without nested Resources folder
-            let directResourcesURL = appContentsURL.appendingPathComponent("Resources")
-            print("KokoroSynthesisAudioUnit: Checking direct resources at \(directResourcesURL.path)")
-            if fileManager.fileExists(atPath: directResourcesURL.appendingPathComponent("kokoro-v1_0.safetensors").path) {
-                return directResourcesURL
-            }
-        }
-
-        // Try extension's own bundle resources
-        if let bundleURL = Bundle.main.resourceURL?.appendingPathComponent("Resources") {
-            if fileManager.fileExists(atPath: bundleURL.path) {
-                return bundleURL
-            }
-        }
-
-        // Try app group container
-        if let containerURL = fileManager.containerURL(forSecurityApplicationGroupIdentifier: Constants.appGroupIdentifier) {
-            let modelsURL = containerURL.appendingPathComponent("Models")
-            if fileManager.fileExists(atPath: modelsURL.path) {
-                return modelsURL
-            }
-        }
-
-        // Try main bundle directly
-        if let bundleURL = Bundle.main.resourceURL {
-            return bundleURL
-        }
-
-        return nil
-    }
-
-    /// Process any requests that were queued while model was loading
-    private func processPendingRequests() async {
-        // Atomically take all pending requests to avoid race with new incoming requests
-        let requests = takePendingRequests()
-
-        for request in requests {
-            if useStreamingMode {
-                let ssml = request.ssmlRepresentation
-                let voiceIdentifier = request.voice.identifier
-                let segments = SSMLParser.parse(ssml)
-                let voiceId = voiceIdentifier.replacingOccurrences(of: Constants.voiceIdentifierPrefix, with: "")
-
-                let buffer = StreamingAudioBuffer()
-                activeStreamingBuffer = buffer
-                await synthesizeSegmentsStreaming(segments, voiceId: voiceId, into: buffer)
-            } else {
-                let ssml = request.ssmlRepresentation
-                let voiceIdentifier = request.voice.identifier
-                await performSynthesisLegacy(ssml: ssml, voiceIdentifier: voiceIdentifier)
-            }
-        }
+        logger.notice("Loading extension model at \(model.path, privacy: .public)")
+        try await KokoroEngine.shared.loadModel(from: resourceURL)
+        logger.notice("Extension model ready")
     }
 
     // MARK: - Voice Registration
@@ -305,12 +222,9 @@ public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit,
     /// Provide available voices to the system
     public override var speechVoices: [AVSpeechSynthesisProviderVoice] {
         get {
-            let enabledVoices = configManager.getEnabledVoices()
-
-            // If no voices enabled, fall back to all available voices to prevent crash
-            let voicesToReturn = enabledVoices.isEmpty
-                ? Constants.availableVoices.map { VoiceConfiguration(from: $0, isEnabled: true) }
-                : enabledVoices
+            let voicesToReturn = Constants.availableVoices
+                .filter { Constants.packagedVoiceIds.contains($0.id) }
+                .map { VoiceConfiguration(from: $0, isEnabled: true) }
 
             return voicesToReturn.map { config in
                 AVSpeechSynthesisProviderVoice(
@@ -342,15 +256,7 @@ public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit,
         hasEmittedFirstSpeech = false
         #endif
 
-        // If model isn't ready, queue the request
-        guard isModelReady else {
-            print("KokoroSynthesisAudioUnit: Model not ready, queueing request")
-            appendPendingRequest(speechRequest)
-            return
-        }
-
-        // Check streaming mode
-        guard useStreamingMode else {
+        if !useStreamingMode {
             synthesizeSpeechRequestLegacy(speechRequest)
             return
         }
@@ -371,7 +277,17 @@ public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit,
         // Start synthesis task
         let task = Task { @Sendable [weak self] in
             guard let self = self else { return }
-            await self.synthesizeSegmentsStreaming(segmentsCopy, voiceId: voiceId, into: buffer)
+            do {
+                try await self.loadModel()
+                try Task.checkCancellation()
+                self.logger.notice("Synthesizing voice \(voiceId, privacy: .public)")
+                await self.synthesizeSegmentsStreaming(segmentsCopy, voiceId: voiceId, into: buffer)
+            } catch is CancellationError {
+                buffer.reset()
+            } catch {
+                self.logger.error("Model initialization failed: \(error.localizedDescription, privacy: .public)")
+                buffer.markFailed(error: error)
+            }
         }
         currentSynthesisTask = task
     }
@@ -450,13 +366,14 @@ public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit,
                 }
             }
 
+            logger.notice("Synthesis generation complete")
             buffer.markComplete()
 
         } catch is CancellationError {
             // Clean exit on cancellation
             print("KokoroSynthesisAudioUnit: Synthesis cancelled")
         } catch {
-            print("KokoroSynthesisAudioUnit: Synthesis error: \(error)")
+            logger.error("Synthesis failed: \(error.localizedDescription, privacy: .public)")
             buffer.markFailed(error: error)
         }
     }
@@ -656,7 +573,13 @@ public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit,
         // Process synthesis using dispatch queue
         synthesisQueue.async { [self] in
             Task {
-                await self.performSynthesisLegacy(ssml: ssml, voiceIdentifier: voiceIdentifier)
+                do {
+                    try await self.loadModel()
+                    await self.performSynthesisLegacy(ssml: ssml, voiceIdentifier: voiceIdentifier)
+                } catch {
+                    self.logger.error("Legacy initialization failed: \(error.localizedDescription, privacy: .public)")
+                    self.withStateLock { self._legacySynthesisCompletedEmpty = true }
+                }
             }
         }
     }

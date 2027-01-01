@@ -169,6 +169,8 @@ public enum Constants {
     ]
 
     /// Get voice definition by ID
+    public static let packagedVoiceIds: Set<String> = ["af_alloy", "af_aoede", "af_bella", "af_heart", "af_jessica", "af_kore", "af_nicole", "af_nova", "af_river", "af_sarah", "af_sky", "am_adam", "am_echo", "am_michael", "bf_alice", "bf_emma", "bm_daniel", "bm_george"]
+
     public static func voiceDefinition(forId id: String) -> VoiceDefinition? {
         return availableVoices.first { $0.id == id }
     }

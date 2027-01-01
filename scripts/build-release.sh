@@ -380,6 +380,19 @@ VOICE_COUNT=$(find "$RESOURCES_DEST/voices" \
 echo "All 18 voice files present"
 echo "Daniel voice integrity verified"
 
+# Embed independent, verified extension resources before signing.
+EXT_RES="$EXTENSION/Contents/Resources"
+mkdir -p "$EXT_RES/voices"
+cp "$MODEL_FILE" "$CONFIG_FILE" "$EXT_RES/"
+cp "$VOICES_DIR"/*.safetensors "$EXT_RES/voices/"
+verify_hash "$MODEL_HASH" "$EXT_RES/kokoro-v1_0.safetensors"
+verify_hash "$DANIEL_HASH" "$EXT_RES/voices/bm_daniel.safetensors"
+[ "$(find "$EXT_RES/voices" -name '*.safetensors' -type f | wc -l | tr -d ' ')" -eq 18 ] || die "Extension voice count mismatch"
+# Remove only the redundant generated host resource copy.
+if [ -f "$RESOURCES_DEST/Resources/kokoro-v1_0.safetensors" ]; then
+    rm -f "$RESOURCES_DEST/Resources/kokoro-v1_0.safetensors"
+fi
+
 # Sign application after all resources are embedded
 echo ""
 echo "Applying ad hoc code signatures..."
@@ -394,10 +407,10 @@ app = Path(sys.argv[1])
 
 def sign(path):
     print(f"Signing: {path}", flush=True)
-    subprocess.run(
-        ["codesign", "--force", "--sign", "-", str(path)],
-        check=True
-    )
+    args = ["codesign", "--force", "--sign", "-"]
+    if path.name == "KokoroVoiceExtension.appex":
+        args += ["--entitlements", "KokoroVoiceExtension/KokoroVoiceExtension-unsigned.entitlements"]
+    subprocess.run(args + [str(path)], check=True)
 
 # Sign standalone Mach-O libraries first.
 for root, dirs, files in os.walk(app):

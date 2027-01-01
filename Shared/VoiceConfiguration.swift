@@ -121,16 +121,9 @@ public final class VoiceConfigurationManager: @unchecked Sendable {
     public init(suiteName: String?) {
         self.suiteName = suiteName ?? "standard"
 
-        // Try App Group first, fall back to standard UserDefaults for unsigned builds
-        if let suiteName = suiteName,
-           let groupDefaults = UserDefaults(suiteName: suiteName) {
-            self.userDefaults = groupDefaults
-            self.isUsingAppGroup = true
-        } else {
-            self.userDefaults = UserDefaults.standard
-            self.isUsingAppGroup = false
-            print("VoiceConfigurationManager: App Group unavailable, using standard UserDefaults (all voices enabled)")
-        }
+        // This ad hoc distribution deliberately uses a fixed packaged catalogue.
+        self.userDefaults = UserDefaults.standard
+        self.isUsingAppGroup = false
     }
 
     // MARK: - Public Methods
@@ -233,7 +226,7 @@ public final class VoiceConfigurationManager: @unchecked Sendable {
 
     /// Create voice configurations with all voices enabled (for unsigned builds)
     private func createAllVoicesEnabledConfiguration() -> [VoiceConfiguration] {
-        return Constants.availableVoices.map { definition in
+        return Constants.availableVoices.filter { Constants.packagedVoiceIds.contains($0.id) }.map { definition in
             VoiceConfiguration(from: definition, isEnabled: true)
         }
     }

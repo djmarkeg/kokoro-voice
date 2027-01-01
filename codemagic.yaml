@@ -1,0 +1,33 @@
+workflows:
+  kokoro-macos:
+    name: Build KokoroVoice DMG
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+
+    environment:
+      xcode: latest
+
+    scripts:
+      - name: Check build environment
+        script: |
+          uname -m
+          sw_vers
+          xcodebuild -version
+          swift --version
+
+      - name: Install dependencies
+        script: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+
+      - name: Build KokoroVoice DMG
+        script: |
+          make dist
+
+      - name: Verify installer exists
+        script: |
+          ls -lh ./*.dmg
+
+    artifacts:
+      - "*.dmg"

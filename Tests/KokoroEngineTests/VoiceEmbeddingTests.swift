@@ -14,7 +14,7 @@ final class VoiceEmbeddingTests: XCTestCase {
         // Voice IDs should follow pattern: {region}{gender}_{name}
         // region: a (American), b (British)
         // gender: f (female), m (male)
-        for voice in Constants.availableVoices {
+        for voice in Constants.availableVoices where Constants.packagedVoiceIds.contains(voice.id) {
             let id = voice.id
             XCTAssertTrue(id.count > 3, "Voice ID '\(id)' is too short")
 
@@ -29,7 +29,7 @@ final class VoiceEmbeddingTests: XCTestCase {
     }
 
     func testVoiceLanguageMatchesIdPrefix() {
-        for voice in Constants.availableVoices {
+        for voice in Constants.availableVoices where Constants.packagedVoiceIds.contains(voice.id) {
             let expectedLanguage = voice.id.hasPrefix("a") ? "en-US" : "en-GB"
             XCTAssertEqual(
                 voice.language,
@@ -40,7 +40,7 @@ final class VoiceEmbeddingTests: XCTestCase {
     }
 
     func testVoiceGenderMatchesIdPrefix() {
-        for voice in Constants.availableVoices {
+        for voice in Constants.availableVoices where Constants.packagedVoiceIds.contains(voice.id) {
             let genderChar = voice.id.dropFirst().first!
             let expectedGender: Constants.VoiceDefinition.Gender = genderChar == "f" ? .female : .male
             XCTAssertEqual(
@@ -80,14 +80,14 @@ final class VoiceEmbeddingTests: XCTestCase {
     func testKokoroLanguageFromVoiceIdEdgeCases() {
         // Edge cases and unusual inputs
         XCTAssertEqual(KokoroLanguage.from(voiceId: ""), .enUS)  // Empty defaults to US
-        XCTAssertEqual(KokoroLanguage.from(voiceId: "b"), .enGB)  // Single 'b' is British
+        XCTAssertEqual(KokoroLanguage.from(voiceId: "b"), .enUS)  // Invalid one-letter ID
         XCTAssertEqual(KokoroLanguage.from(voiceId: "B_test"), .enUS)  // Uppercase is not British
         XCTAssertEqual(KokoroLanguage.from(voiceId: "british"), .enGB)  // Starts with 'b'
     }
 
     func testKokoroLanguageCaseIterable() {
         let allCases = KokoroLanguage.allCases
-        XCTAssertEqual(allCases.count, 2)
+        XCTAssertEqual(allCases.count, 5)
         XCTAssertTrue(allCases.contains(.enUS))
         XCTAssertTrue(allCases.contains(.enGB))
     }
@@ -135,6 +135,7 @@ final class VoiceEmbeddingTests: XCTestCase {
     func testAllErrorsHaveDescriptions() {
         let errors: [KokoroEngineError] = [
             .modelNotLoaded,
+            .tooManyTokens,
             .voiceNotFound("test"),
             .synthesisError("test"),
             .modelLoadError("test"),

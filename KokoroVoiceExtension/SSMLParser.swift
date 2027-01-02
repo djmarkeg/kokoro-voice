@@ -132,7 +132,7 @@ private class SSMLXMLParser: NSObject, XMLParserDelegate {
     // MARK: - Public Methods
 
     func parse() -> [SSMLParser.SynthesisSegment] {
-        parser.parse()
+        guard parser.parse(), parser.parserError == nil else { return [] }
 
         // Add any remaining text as a segment
         flushCurrentText()
@@ -152,7 +152,7 @@ private class SSMLXMLParser: NSObject, XMLParserDelegate {
 
         segments.append(SSMLParser.SynthesisSegment(
             text: trimmedText,
-            rate: rateStack.last ?? 1.0,
+            rate: Self.safeRate(rateStack.last ?? 1.0),
             pitch: pitchStack.last ?? 1.0,
             pauseBefore: pendingPause
         ))
@@ -192,7 +192,8 @@ private class SSMLXMLParser: NSObject, XMLParserDelegate {
 
             // Parse break duration
             if let timeStr = attributeDict["time"] {
-                pendingPause += parseTime(timeStr)
+                let seconds = parseTime(timeStr)
+                if seconds.isFinite && seconds > 0 { pendingPause = min(30, pendingPause + seconds) }
             } else if let strengthStr = attributeDict["strength"] {
                 pendingPause += parseStrength(strengthStr)
             } else {
@@ -260,12 +261,12 @@ private class SSMLXMLParser: NSObject, XMLParserDelegate {
         }
     }
 
-    func parser(_ parser: XMLParser, parseErrorOccurred parseError: Error) {
-        // Log but don't crash - we'll fall back to plain text extraction
-        print("SSMLParser: XML parse error: \(parseError.localizedDescription)")
-    }
-
     // MARK: - Attribute Parsing
+
+    private static func safeRate(_ value: Float) -> Float {
+        guard value.isFinite, value > 0 else { return 1 }
+        return min(3, max(0.25, value))
+    }
 
     /// Parse rate attribute value
     /// Supports: percentage (150%, +50%, -25%), named values (slow, fast, etc.)

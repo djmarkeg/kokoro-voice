@@ -96,6 +96,7 @@ public class VoiceManager: NSObject, ObservableObject {
 
     /// Refresh voice list
     public func refreshVoices() {
+        AVSpeechSynthesisProviderVoice.updateSpeechVoices()
         loadVoices()
     }
 

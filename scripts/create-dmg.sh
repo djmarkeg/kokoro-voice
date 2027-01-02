@@ -50,15 +50,13 @@ cp -R "$DIST_DIR/KokoroVoice.app" "$DMG_TEMP/"
 # Finder-launchable scripts; no manual command entry required.
 cp "$DIST_DIR/install.sh" "$DMG_TEMP/Install KokoroVoice.command"
 cp "$SCRIPT_DIR/uninstall.sh" "$DMG_TEMP/Uninstall KokoroVoice.command"
+cp "$SCRIPT_DIR/check-install.sh" "$DMG_TEMP/Check KokoroVoice.command"
+cp "$DIST_DIR/Models.sha256" "$DMG_TEMP/"
+cp "$DIST_DIR/Toolchain.txt" "$DMG_TEMP/"
+if [ -s "$DIST_DIR/Package.resolved" ]; then cp "$DIST_DIR/Package.resolved" "$DMG_TEMP/"; fi
 chmod +x "$DMG_TEMP/"*.command
 cp "$PROJECT_DIR/INSTALL.md" "$DMG_TEMP/START HERE.txt"
 cp "$PROJECT_DIR/LICENSE" "$DMG_TEMP/LICENSE.txt"
-
-# Check model size to set appropriate DMG size
-MODEL_SIZE=0
-if [ -f "$DMG_TEMP/KokoroVoice.app/Contents/Resources/kokoro-v1_0.safetensors" ]; then
-    MODEL_SIZE=$(du -sm "$DMG_TEMP/KokoroVoice.app/Contents/Resources" | cut -f1)
-fi
 
 # Calculate DMG size (contents + 20% overhead, minimum 100MB)
 CONTENTS_SIZE=$(du -sm "$DMG_TEMP" | cut -f1)

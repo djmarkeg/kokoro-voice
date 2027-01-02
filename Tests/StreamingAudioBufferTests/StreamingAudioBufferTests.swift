@@ -309,17 +309,27 @@ final class StreamingAudioBufferTests: XCTestCase {
             _ = await buffer.enqueue(.audio([1.0]))
         }
 
-        // Next should be dropped (returns true but doesn't enqueue)
-        let cont = await buffer.enqueue(.audio([2.0]))
-        XCTAssertTrue(cont, "Should return true (don't stop synthesis)")
-
-        // Verify by reading: should get exactly maxChunks frames
-        buffer.markComplete()
-        var output = [Float](repeating: 0, count: StreamingAudioBuffer.maxChunks + 10)
-        let result = output.withUnsafeMutableBufferPointer { ptr in
+        let producer = Task { await buffer.enqueue(.audio([2.0])) }
+        let watchdog = Task {
+            do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { return }
+            producer.cancel()
+        }
+        defer { watchdog.cancel() }
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        var output = [Float](repeating: 0, count: StreamingAudioBuffer.maxChunks)
+        let initial = output.withUnsafeMutableBufferPointer { ptr in
             buffer.readFrames(into: ptr.baseAddress!, count: UInt32(ptr.count))
         }
-        XCTAssertEqual(Int(result.framesRead), StreamingAudioBuffer.maxChunks, "Should have exactly maxChunks frames")
+        XCTAssertEqual(Int(initial.framesRead), StreamingAudioBuffer.maxChunks)
+        let accepted = await producer.value
+        XCTAssertTrue(accepted)
+        buffer.markComplete()
+        let final = output.withUnsafeMutableBufferPointer { ptr in
+            buffer.readFrames(into: ptr.baseAddress!, count: 1)
+        }
+        XCTAssertEqual(final.framesRead, 1)
+        XCTAssertEqual(output.first, 2.0)
+        XCTAssertTrue(final.isComplete)
     }
 
     // MARK: - Buffered Frames Tests

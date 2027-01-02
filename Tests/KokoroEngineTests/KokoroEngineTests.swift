@@ -148,33 +148,14 @@ final class KokoroEngineTests: XCTestCase {
 
     func testInitialModelStatus() async {
         let engine = KokoroEngine.shared
-        // Without loading, model should not be loaded
-        // Note: This test assumes fresh state, which may not be true in test suite
-        // The actual state depends on whether model was loaded in previous tests
-    }
-
-    // MARK: - Voice Embedding Tests
-
-    func testAvailableVoiceIdsInitiallyEmpty() async {
-        // Create a new engine context (note: shared instance may have state)
-        let engine = KokoroEngine.shared
-
-        // If model is not loaded, unload first to reset
-        if !await engine.isModelLoaded {
-            // Available voices depends on whether model was loaded
-            // This is a basic sanity check
-            let _ = await engine.availableVoiceIds()
-        }
+        let loaded = await engine.isModelLoaded
+        let ids = await engine.availableVoiceIds()
+        if !loaded { XCTAssertTrue(ids.isEmpty) }
     }
 
     func testIsVoiceAvailableReturnsFalseForUnknown() async {
-        let engine = KokoroEngine.shared
-
-        // Unknown voice should not be available
-        let isAvailable = await engine.isVoiceAvailable("nonexistent_voice_xyz")
-        // Note: May be true if stub implementation marks all voices available
-        // This test verifies the method doesn't crash
-        _ = isAvailable
+        let available = await KokoroEngine.shared.isVoiceAvailable("not_a_real_voice")
+        XCTAssertFalse(available)
     }
 
     func testGenerateAudioThrowsWhenModelNotLoaded() async {
@@ -194,18 +175,18 @@ final class KokoroEngineTests: XCTestCase {
         }
     }
 
-    func testGenerateAudioEmptyTextReturnsEmptyArray() async throws {
+    func testGenerateAudioEmptyInput() async throws {
         let engine = KokoroEngine.shared
-
-        // Empty text should return empty array regardless of model state
-        // This is handled before model check
-        // Note: Current implementation checks model first, so this may throw
-        // if model not loaded - which is acceptable behavior
+        do {
+            let result = try await engine.generateAudio(text: " ", voiceId: "bm_daniel")
+            XCTAssertTrue(result.isEmpty)
+        } catch KokoroEngineError.modelNotLoaded {
+            let loaded = await engine.isModelLoaded
+            XCTAssertFalse(loaded)
+        }
     }
 
     func testDefaultVoiceFallback() async {
-        let engine = KokoroEngine.shared
-
         // Verify default voice constant is set correctly
         XCTAssertEqual(Constants.defaultVoice, "af_heart")
 
@@ -250,7 +231,7 @@ final class ConstantsTests: XCTestCase {
     func testVoiceDefinitionLookup() {
         let heart = Constants.voiceDefinition(forId: "af_heart")
         XCTAssertNotNil(heart)
-        XCTAssertEqual(heart?.name, "Kokoro Heart")
+        XCTAssertEqual(heart?.name, "Heart")
         XCTAssertEqual(heart?.language, "en-US")
         XCTAssertEqual(heart?.gender, .female)
     }
@@ -263,8 +244,8 @@ final class ConstantsTests: XCTestCase {
     func testDefaultEnabledVoices() {
         let defaults = Constants.defaultEnabledVoiceIds
         XCTAssertTrue(defaults.contains("af_heart"))
-        XCTAssertTrue(defaults.contains("am_adam"))
-        XCTAssertTrue(defaults.contains("bf_alice"))
+        XCTAssertEqual(defaults.count, SupportedLanguage.allCases.count)
+        XCTAssertTrue(defaults.contains("bf_emma"))
     }
 
     func testAllVoicesHaveUniqueIds() {
@@ -275,7 +256,7 @@ final class ConstantsTests: XCTestCase {
 
     func testAllVoicesHaveValidLanguage() {
         for voice in Constants.availableVoices {
-            XCTAssertTrue(["en-US", "en-GB"].contains(voice.language),
+            XCTAssertTrue(SupportedLanguage(rawValue: voice.language) != nil,
                          "Voice \(voice.id) has invalid language: \(voice.language)")
         }
     }

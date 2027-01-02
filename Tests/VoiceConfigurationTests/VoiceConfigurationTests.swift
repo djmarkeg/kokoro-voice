@@ -120,109 +120,18 @@ final class VoiceConfigurationTests: XCTestCase {
         manager.clearAll()
     }
 
-    func testManagerSavesAndLoadsVoices() {
-        let testSuiteName = "test.voiceconfig.\(UUID().uuidString)"
-        let manager = VoiceConfigurationManager(suiteName: testSuiteName)
-        manager.clearAll()
-
-        let testVoices = [
-            VoiceConfiguration(
-                id: "af_heart",
-                name: "Kokoro Heart",
-                language: "en-US",
-                gender: .female,
-                quality: .a,
-                isEnabled: true
-            ),
-            VoiceConfiguration(
-                id: "am_adam",
-                name: "Kokoro Adam",
-                language: "en-US",
-                gender: .male,
-                quality: .a,
-                isEnabled: false
-            )
-        ]
-
-        manager.saveVoiceConfigurations(testVoices)
-        let loaded = manager.getAllVoices()
-
-        XCTAssertEqual(loaded.count, 2)
-        XCTAssertEqual(loaded[0].id, "af_heart")
-        XCTAssertTrue(loaded[0].isEnabled)
-        XCTAssertEqual(loaded[1].id, "am_adam")
-        XCTAssertFalse(loaded[1].isEnabled)
-
-        manager.clearAll()
-    }
-
-    func testManagerGetEnabledVoicesFiltersCorrectly() {
-        let testSuiteName = "test.voiceconfig.\(UUID().uuidString)"
-        let manager = VoiceConfigurationManager(suiteName: testSuiteName)
-        manager.clearAll()
-
-        let testVoices = [
-            VoiceConfiguration(id: "af_heart", name: "Heart", language: "en-US", gender: .female, quality: .a, isEnabled: true),
-            VoiceConfiguration(id: "am_adam", name: "Adam", language: "en-US", gender: .male, quality: .a, isEnabled: false),
-            VoiceConfiguration(id: "bf_alice", name: "Alice", language: "en-GB", gender: .female, quality: .a, isEnabled: true)
-        ]
-
-        manager.saveVoiceConfigurations(testVoices)
-        let enabledVoices = manager.getEnabledVoices()
-
-        XCTAssertEqual(enabledVoices.count, 2)
-        XCTAssertTrue(enabledVoices.allSatisfy { $0.isEnabled })
-        XCTAssertTrue(enabledVoices.contains { $0.id == "af_heart" })
-        XCTAssertTrue(enabledVoices.contains { $0.id == "bf_alice" })
-        XCTAssertFalse(enabledVoices.contains { $0.id == "am_adam" })
-
-        manager.clearAll()
-    }
-
-    func testManagerToggleVoice() {
-        let testSuiteName = "test.voiceconfig.\(UUID().uuidString)"
-        let manager = VoiceConfigurationManager(suiteName: testSuiteName)
-        manager.clearAll()
-
-        let testVoices = [
-            VoiceConfiguration(id: "af_heart", name: "Heart", language: "en-US", gender: .female, quality: .a, isEnabled: true)
-        ]
-
-        manager.saveVoiceConfigurations(testVoices)
-
-        // Toggle off
-        manager.toggleVoice(withId: "af_heart")
-        var loaded = manager.getAllVoices()
-        XCTAssertFalse(loaded[0].isEnabled)
-
-        // Toggle on
-        manager.toggleVoice(withId: "af_heart")
-        loaded = manager.getAllVoices()
-        XCTAssertTrue(loaded[0].isEnabled)
-
-        manager.clearAll()
-    }
-
-    func testManagerSetVoiceEnabled() {
-        let testSuiteName = "test.voiceconfig.\(UUID().uuidString)"
-        let manager = VoiceConfigurationManager(suiteName: testSuiteName)
-        manager.clearAll()
-
-        let testVoices = [
-            VoiceConfiguration(id: "af_heart", name: "Heart", language: "en-US", gender: .female, quality: .a, isEnabled: false)
-        ]
-
-        manager.saveVoiceConfigurations(testVoices)
-
-        manager.setVoiceEnabled(withId: "af_heart", enabled: true)
-        var loaded = manager.getAllVoices()
-        XCTAssertTrue(loaded[0].isEnabled)
-
+    func testFixedCatalogueDoesNotDependOnAppGroups() {
+        let manager = VoiceConfigurationManager(suiteName: "test.fixed")
+        XCTAssertFalse(manager.hasAppGroupAccess)
+        manager.saveVoiceConfigurations([])
+        manager.toggleVoice(withId: "bm_daniel")
         manager.setVoiceEnabled(withId: "af_heart", enabled: false)
-        loaded = manager.getAllVoices()
-        XCTAssertFalse(loaded[0].isEnabled)
-
-        manager.clearAll()
+        let voices = manager.getEnabledVoices()
+        XCTAssertEqual(Set(voices.map { $0.id }), Constants.packagedVoiceIds)
+        XCTAssertEqual(voices.count, 18)
+        XCTAssertEqual(voices.filter { $0.language == "en-GB" }.count, 4)
+        XCTAssertEqual(voices.filter { $0.language == "en-US" }.count, 14)
+        XCTAssertEqual(manager.getVoice(byId: "bm_daniel")?.identifier, "com.kokorovoice.bm_daniel")
     }
 
     // MARK: - Edge Cases
@@ -258,7 +167,7 @@ final class VoiceConfigurationTests: XCTestCase {
         manager.toggleVoice(withId: "nonexistent_voice")
 
         let loaded = manager.getAllVoices()
-        XCTAssertEqual(loaded.count, 1)
+        XCTAssertEqual(loaded.count, 18)
         XCTAssertTrue(loaded[0].isEnabled) // Original voice unchanged
 
         manager.clearAll()

@@ -90,7 +90,7 @@ public enum Constants {
         public static let manufacturer: String = "KOKO"
 
         /// Subtype code (4 characters)
-        public static let subtype: String = "KVSP"
+        public static let subtype: String = "kokr"
 
         /// Type code for speech synthesizer
         public static let type: String = "ausp"

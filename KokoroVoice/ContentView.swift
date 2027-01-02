@@ -287,6 +287,8 @@ struct SettingsView: View {
 
 // MARK: - Preview
 
+#if !KV_PREFLIGHT
 #Preview {
     ContentView()
 }
+#endif

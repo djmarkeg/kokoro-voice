@@ -1,4 +1,3 @@
-
 #!/bin/bash
 # KokoroVoice model downloader
 # Revised v1.1

@@ -87,6 +87,8 @@ targets:
     platform: macOS
     deploymentTarget: "15.0"
     sources:
+      - path: RenderCore
+        type: group
       - path: KokoroVoiceExtension
         type: group
         excludes:
@@ -96,6 +98,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.kokorovoice.app.extension
         PRODUCT_NAME: KokoroVoiceExtension
         INFOPLIST_FILE: KokoroVoiceExtension/Info.plist
+        SWIFT_OBJC_BRIDGING_HEADER: RenderCore/include/KVRenderCore.h
         CODE_SIGN_ENTITLEMENTS: KokoroVoiceExtension/KokoroVoiceExtension.entitlements
         LD_RUNPATH_SEARCH_PATHS:
           - "$(inherited)"

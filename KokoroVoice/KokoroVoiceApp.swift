@@ -4,6 +4,9 @@
 // Main application entry point for the Kokoro Voice host app.
 
 import SwiftUI
+import AVFoundation
+import AudioToolbox
+import os
 import KokoroVoiceShared
 
 @main
@@ -51,7 +54,25 @@ struct KokoroVoiceApp: App {
 class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        print("KokoroVoice: Application launched")
+        let log = Logger(subsystem: "com.kokorovoice.app", category: "Discovery")
+        let revision = Bundle.main.object(forInfoDictionaryKey: "KokoroRevision") as? String ?? "local"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
+        let key = "lastVoiceCatalogue"
+        let catalogue = revision + "-" + build
+        if UserDefaults.standard.string(forKey: key) != catalogue {
+            AVSpeechSynthesisProviderVoice.updateSpeechVoices()
+            UserDefaults.standard.set(catalogue, forKey: key)
+        }
+        func code(_ value: String) -> UInt32 {
+            value.utf8.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+        }
+        var description = AudioComponentDescription(
+            componentType: code(Constants.AudioUnit.type),
+            componentSubType: code(Constants.AudioUnit.subtype),
+            componentManufacturer: code(Constants.AudioUnit.manufacturer),
+            componentFlags: 0, componentFlagsMask: 0)
+        let found = AudioComponentFindNext(nil, &description) != nil
+        log.notice("revision=\(catalogue, privacy: .public) audioComponent=\(found)")
 
         // Load model in background
         Task {

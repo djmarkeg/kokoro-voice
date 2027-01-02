@@ -282,10 +282,13 @@ public actor KokoroEngine {
     ///   - speed: Speech speed multiplier (1.0 = normal)
     /// - Returns: Audio samples as Float32 array at 24kHz sample rate
     /// - Throws: KokoroEngineError if synthesis fails
-    public func generateAudio(text: String, voiceId: String, speed: Float = 1.0) async throws -> [Float] {
+    public func generateAudio(text: String, voiceId: String, speed: Float = 1.0, tokenLimit: Int = 510) async throws -> [Float] {
         guard isLoaded else {
             throw KokoroEngineError.modelNotLoaded
         }
+
+        try Task.checkCancellation()
+        guard speed.isFinite, speed > 0 else { throw KokoroEngineError.synthesisError("Invalid speech rate") }
 
         // Handle empty text
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -314,7 +317,7 @@ public actor KokoroEngine {
                 voice: voiceEmbedding,
                 language: language.kokoroLanguage,
                 text: text,
-                speed: speed
+                speed: speed, tokenLimit: tokenLimit
             )
             return audioBuffer
         } catch KokoroTTS.KokoroTTSError.tooManyTokens {

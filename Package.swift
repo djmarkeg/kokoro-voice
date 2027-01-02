@@ -35,11 +35,13 @@ let package = Package(
             path: "Shared"
         ),
 
+        .target(name: "KVRenderCore", path: "RenderCore", publicHeadersPath: "include"),
+
         // Extension with SSML parser and Audio Unit
         .target(
             name: "KokoroVoiceExtension",
             dependencies: [
-                "KokoroVoiceShared",
+                "KokoroVoiceShared", "KVRenderCore",
                 .product(name: "KokoroSwift", package: "kokoro-ios"),
             ],
             path: "KokoroVoiceExtension",
@@ -67,5 +69,11 @@ let package = Package(
             dependencies: ["KokoroVoiceShared"],
             path: "Tests/StreamingAudioBufferTests"
         ),
-    ]
+        .testTarget(
+            name: "KokoroEngineTests",
+            dependencies: ["KokoroVoiceShared"],
+            path: "Tests/KokoroEngineTests"
+        ),
+    ],
+    swiftLanguageModes: [.v5]
 )

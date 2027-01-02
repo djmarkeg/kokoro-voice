@@ -166,7 +166,7 @@ public final class KokoroTTS {
   /// - Returns: Array of audio samples as Float values
   /// - Throws: `KokoroTTSError.tooManyTokens` if text is too long,
   ///           or `G2PProcessorError` if G2P processing fails
-  public func generateAudio(voice: MLXArray, language: Language, text: String, speed: Float = 1.0) throws -> ([Float], [MToken]?) {
+  public func generateAudio(voice: MLXArray, language: Language, text: String, speed: Float = 1.0, tokenLimit: Int = KokoroTTS.Constants.maxTokenCount) throws -> ([Float], [MToken]?) {
     // Update language if it has changed
     try updateLanguageIfNeeded(language)
 
@@ -174,7 +174,12 @@ public final class KokoroTTS {
     let (phonemizedText, tokenArray) = try phonemizeText(text)
 
     // Step 2: Tokenize and prepare input
-    let (paddedInputIds, attentionMask, inputLengths, textMask, inputIds) = try prepareInputTensors(phonemizedText)
+    let inputIds = Tokenizer.tokenize(phonemizedText: phonemizedText)
+    guard !inputIds.isEmpty else { return ([], tokenArray) }
+    guard inputIds.count <= Swift.min(tokenLimit, Constants.maxTokenCount) else {
+      throw KokoroTTSError.tooManyTokens
+    }
+    let (paddedInputIds, attentionMask, inputLengths, textMask) = prepareInputTensors(inputIds)
 
     // Step 3: Extract style embeddings from voice
     let (globalStyle, acousticStyle) = extractStyleEmbeddings(from: voice, tokenCount: inputIds.count)
@@ -248,16 +253,7 @@ public final class KokoroTTS {
   ///   - attentionMask: Mask for attention mechanism
   ///   - inputLengths: Length of input sequence
   ///   - textMask: Mask for text padding
-  ///   - inputIds: Original token IDs before padding
-  private func prepareInputTensors(_ phonemizedText: String) throws -> (MLXArray, MLXArray, MLXArray, MLXArray, [Int]) {
-    // Tokenize phonemized text
-    let inputIds = Tokenizer.tokenize(phonemizedText: phonemizedText)
-
-    // Check token count limit
-    guard inputIds.count <= Constants.maxTokenCount else {
-      throw KokoroTTSError.tooManyTokens
-    }
-
+  private func prepareInputTensors(_ inputIds: [Int]) -> (MLXArray, MLXArray, MLXArray, MLXArray) {
     // Add padding tokens at start and end
     let paddedInputIdsArray = [0] + inputIds + [0]
     let paddedInputIds = MLXArray(paddedInputIdsArray).expandedDimensions(axes: [0])
@@ -276,7 +272,7 @@ public final class KokoroTTS {
     let swiftTextMaskInt = swiftTextMask.map { !$0 ? 1 : 0 }
     let attentionMask = MLXArray(swiftTextMaskInt).reshaped(textMask.shape)
 
-    return (paddedInputIds, attentionMask, inputLengths, textMask, inputIds)
+    return (paddedInputIds, attentionMask, inputLengths, textMask)
   }
 
   /// Extracts style embeddings from the voice array.

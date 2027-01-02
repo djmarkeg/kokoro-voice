@@ -1,354 +1,108 @@
-// KokoroVoiceExtension/KokoroSynthesisAudioUnit.swift
-// KokoroVoice
-//
-// Main Audio Unit class implementing AVSpeechSynthesisProviderAudioUnit
-// for the Kokoro TTS Speech Synthesis Provider.
-//
-// Implements chunked audio streaming for low-latency playback:
-// - Audio plays within ~500ms of request (TTFA target)
-// - Progressive streaming while synthesis continues in background
-// - Graceful degradation on buffer underrun (silence, never block)
-
 import Foundation
 import AVFoundation
 import AudioToolbox
 import KokoroVoiceShared
 import os
-import Accelerate
-
+#if canImport(KVRenderCore)
+import KVRenderCore
+#endif
 #if os(macOS)
 import AppKit
 import CoreAudioKit
 #endif
 
-// MARK: - Kokoro Synthesis Audio Unit
+// Both the render closure and worker retain storage independently of the AU.
+// No request owns the AU. Cancellation invalidates its generation in C.
+private final class RenderStorage: @unchecked Sendable {
+    static let sampleRate: UInt32 = 24_000
+    static let capacity = sampleRate * 64
+    static let scratchFrames: UInt32 = 65_536
+    let raw: OpaquePointer
+    let scratch: UnsafeMutablePointer<Float>
+    let log = Logger(subsystem: "com.kokorovoice.app.extension", category: "Synthesis")
 
-/// Main Audio Unit for Kokoro Speech Synthesis Provider
-/// This class bridges the system's speech synthesis requests to the Kokoro TTS engine.
-@available(macOS 13.0, iOS 16.0, *)
-public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit, @unchecked Sendable {
-
-    // MARK: - Properties
-
-    /// Reference to voice configuration manager
-    private let configManager = VoiceConfigurationManager.shared
-
-    /// Output busses array for audio routing
-    private var _outputBusses: AUAudioUnitBusArray!
-
-    /// Current speech request being processed
-    private var currentRequest: AVSpeechSynthesisProviderRequest?
-
-    /// Serial queue for synthesis operations (legacy mode)
-    private let synthesisQueue = DispatchQueue(
-        label: "com.kokorovoice.synthesis",
-        qos: .userInteractive
-    )
-
-    /// Flag indicating if the model is loaded and ready
-    private let logger = Logger(subsystem: "com.kokorovoice.app.extension", category: "Synthesis")
-
-    /// Pending requests queue (for when model isn't ready) - backing storage
-    private var _pendingRequests: [AVSpeechSynthesisProviderRequest] = []
-
-    // MARK: - Streaming Mode State
-
-    /// Thread-safe state lock (RT-safe, replaces NSLock)
-    private var stateLock = os_unfair_lock()
-
-    /// Active streaming buffer (thread-safe access via stateLock)
-    private var _activeStreamingBuffer: StreamingAudioBuffer?
-
-    /// Current synthesis task (thread-safe access via stateLock)
-    private var _currentSynthesisTask: Task<Void, Never>?
-
-    /// Whether streaming mode is enabled (validated at init)
-    private var useStreamingMode = true
-
-    // MARK: - Streaming Constants
-
-    /// Maximum SSML segments to process (DoS protection for input)
-    /// Separate from buffer's maxChunks which is the internal ring buffer limit
-
-    /// Maximum chunk size for oversized audio splitting (leave 10% headroom)
-    /// 9 seconds at 24kHz = 216,000 frames
-    private static let maxChunkSize = Int(StreamingAudioBuffer.maxBufferedFrames) * 9 / 10
-
-    // MARK: - Legacy Mode State (Non-streaming fallback)
-    // Note: Legacy variables use stateLock for thread safety (accessed from render + synthesis threads)
-
-    /// Legacy: Current audio buffer containing synthesized speech (backing storage)
-    private var _legacyBuffer: AVAudioPCMBuffer?
-
-    /// Legacy: Current position in the audio buffer (backing storage)
-    private var _legacyFramePosition: AVAudioFramePosition = 0
-
-    /// Legacy: Flag indicating synthesis completed with empty result (backing storage)
-    private var _legacySynthesisCompletedEmpty = false
-
-    // MARK: - TTFA Tracking (DEBUG only)
-
-    #if DEBUG
-    /// Flag indicating if first speech frame has been emitted
-    private var hasEmittedFirstSpeech = false
-
-    /// Callback when first speech frame is rendered (for TTFA measurement)
-    /// Must be @Sendable because it's dispatched to main queue from render thread
-    public var onFirstSpeechFrame: (@Sendable () -> Void)?
-    #endif
-
-    // MARK: - Initialization
-
-    public override init(componentDescription: AudioComponentDescription, options: AudioComponentInstantiationOptions = []) throws {
-        try super.init(componentDescription: componentDescription, options: options)
-
-        // Set up output bus with correct audio format
-        guard let outputFormat = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: Constants.sampleRate,
-            channels: AVAudioChannelCount(Constants.channelCount),
-            interleaved: false
-        ) else {
-            throw NSError(domain: "KokoroSynthesisAudioUnit", code: -1, userInfo: [NSLocalizedDescriptionKey: "Failed to create output audio format"])
-        }
-
-        do {
-            let outputBus = try AUAudioUnitBus(format: outputFormat)
-            _outputBusses = AUAudioUnitBusArray(audioUnit: self, busType: .output, busses: [outputBus])
-        } catch {
-            throw NSError(domain: "KokoroSynthesisAudioUnit", code: -2, userInfo: [NSLocalizedDescriptionKey: "Failed to create output bus: \(error)"])
-        }
-
-        // Validate format for streaming mode
-        validateOutputFormat()
-
-        // Load lazily on actual synthesis, not catalogue discovery.
-
-        print("KokoroSynthesisAudioUnit: Initialized with format \(outputFormat), streaming=\(useStreamingMode)")
+    init() throws {
+        guard let core = kv_create(Self.capacity) else { throw KokoroEngineError.invalidAudioFormat }
+        raw = core
+        scratch = .allocate(capacity: Int(Self.scratchFrames))
+        scratch.initialize(repeating: 0, count: Int(Self.scratchFrames))
     }
 
-    // MARK: - Format Validation
-
-    /// Validate output format for streaming compatibility
-    private func validateOutputFormat() {
-        let format = _outputBusses[0].format
-
-        let isCompatible = format.sampleRate == Constants.sampleRate &&
-                           format.channelCount == 1 &&
-                           format.commonFormat == .pcmFormatFloat32
-
-        if !isCompatible {
-            useStreamingMode = false
-            print("KokoroSynthesisAudioUnit: Format mismatch (\(format.sampleRate)Hz, \(format.channelCount)ch), using non-streaming mode")
-        }
+    deinit {
+        scratch.deallocate()
+        kv_destroy(raw)
     }
 
-    // MARK: - Thread-Safe Accessors
-
-    private var activeStreamingBuffer: StreamingAudioBuffer? {
-        get { withStateLock { _activeStreamingBuffer } }
-        set { withStateLock { _activeStreamingBuffer = newValue } }
+    func report(_ id: UInt64, event: String) {
+        var s = KVStats()
+        guard kv_stats(raw, id, &s) else { return }
+        let summary = "request=\(id) \(event) offline=\(s.offline) flags=\(s.flags) calls=\(s.calls) " +
+            "ms=\(s.elapsedNS / 1_000_000) firstPullMs=\(s.firstPullNS / 1_000_000) " +
+            "firstAudioMs=\(s.firstSpeechNS / 1_000_000) finalMs=\(s.finalNS / 1_000_000) " +
+            "produced=\(s.produced) consumed=\(s.consumed) pauses=\(s.pauses) peak=\(s.peak) " +
+            "padding=\(s.padding) longestGap=\(s.longestGap) tail=\(s.tail) waits=\(s.waits) stalls=\(s.stalls) " +
+            "finished=\(s.finished) failed=\(s.failed)"
+        log.notice("\(summary, privacy: .public)")
     }
 
-    private var currentSynthesisTask: Task<Void, Never>? {
-        get { withStateLock { _currentSynthesisTask } }
-        set { withStateLock { _currentSynthesisTask = newValue } }
-    }
-
-    // Thread-safe accessors for legacy state
-    private var legacyBuffer: AVAudioPCMBuffer? {
-        get { withStateLock { _legacyBuffer } }
-        set { withStateLock { _legacyBuffer = newValue } }
-    }
-
-    private var legacyFramePosition: AVAudioFramePosition {
-        get { withStateLock { _legacyFramePosition } }
-        set { withStateLock { _legacyFramePosition = newValue } }
-    }
-
-    private var legacySynthesisCompletedEmpty: Bool {
-        get { withStateLock { _legacySynthesisCompletedEmpty } }
-        set { withStateLock { _legacySynthesisCompletedEmpty = newValue } }
-    }
-
-    // Thread-safe operations for pending requests
-    private func appendPendingRequest(_ request: AVSpeechSynthesisProviderRequest) {
-        withStateLock { _pendingRequests.append(request) }
-    }
-
-    private func takePendingRequests() -> [AVSpeechSynthesisProviderRequest] {
-        withStateLock {
-            let requests = _pendingRequests
-            _pendingRequests.removeAll()
-            return requests
-        }
-    }
-
-    private func clearPendingRequests() {
-        withStateLock { _pendingRequests.removeAll() }
-    }
-
-    private func withStateLock<T>(_ body: () -> T) -> T {
-        os_unfair_lock_lock(&stateLock)
-        defer { os_unfair_lock_unlock(&stateLock) }
-        return body()
-    }
-
-    // MARK: - Audio Unit Configuration
-
-    /// Override outputBusses to provide our configured output
-    public override var outputBusses: AUAudioUnitBusArray {
-        return _outputBusses
-    }
-
-    // MARK: - Model Loading
-
-    private func loadModel() async throws {
-        guard let resourceURL = Bundle(for: type(of: self)).resourceURL else {
-            throw NSError(domain: "KokoroVoice", code: 1, userInfo: [NSLocalizedDescriptionKey: "Extension resources unavailable"])
-        }
-        let model = resourceURL.appendingPathComponent("kokoro-v1_0.safetensors")
-        guard FileManager.default.isReadableFile(atPath: model.path) else {
-            throw NSError(domain: "KokoroVoice", code: 2, userInfo: [NSLocalizedDescriptionKey: "Extension model unreadable"])
-        }
-        logger.notice("Loading extension model at \(model.path, privacy: .public)")
-        try await KokoroEngine.shared.loadModel(from: resourceURL)
-        logger.notice("Extension model ready")
-    }
-
-    // MARK: - Voice Registration
-
-    /// Provide available voices to the system
-    public override var speechVoices: [AVSpeechSynthesisProviderVoice] {
-        get {
-            let voicesToReturn = Constants.availableVoices
-                .filter { Constants.packagedVoiceIds.contains($0.id) }
-                .map { VoiceConfiguration(from: $0, isEnabled: true) }
-
-            let ids = voicesToReturn.map { $0.id }.joined(separator: ",")
-            logger.notice("Provider catalogue: \(voicesToReturn.count) voices: \(ids, privacy: .public)")
-            return voicesToReturn.map { config in
-                AVSpeechSynthesisProviderVoice(
-                    name: config.displayName,
-                    identifier: config.identifier,
-                    primaryLanguages: [config.language],
-                    supportedLanguages: [config.language]
-                )
-            }
-        }
-        set {
-            // Voice list is managed through VoiceConfigurationManager
-        }
-    }
-
-    // MARK: - Speech Synthesis
-
-    /// Handle incoming speech synthesis request
-    public override func synthesizeSpeechRequest(_ speechRequest: AVSpeechSynthesisProviderRequest) {
-        print("KokoroSynthesisAudioUnit: Received synthesis request")
-
-        // Cancel any existing synthesis
-        cancelCurrentSynthesis()
-
-        // Store current request
-        currentRequest = speechRequest
-
-        #if DEBUG
-        hasEmittedFirstSpeech = false
-        #endif
-
-        if !useStreamingMode {
-            synthesizeSpeechRequestLegacy(speechRequest)
-            return
-        }
-
-        // Parse SSML
-        let segments = SSMLParser.parse(speechRequest.ssmlRepresentation)
-        let voiceId = speechRequest.voice.identifier.replacingOccurrences(of: Constants.voiceIdentifierPrefix, with: "")
-
-        print("KokoroSynthesisAudioUnit: Synthesizing (streaming) for voice: \(voiceId), segments: \(segments.count)")
-
-        // Create fresh streaming buffer
-        let buffer = StreamingAudioBuffer()
-        activeStreamingBuffer = buffer
-
-        // Copy segments to ensure Sendable safety (SynthesisSegment is Equatable/value type)
-        let segmentsCopy = segments
-
-        // Experimental bounded prebuffer on the request thread, never the render thread.
-        let firstChunk = DispatchSemaphore(value: 0)
-        let task = Task.detached(priority: .userInitiated) { @Sendable [weak self] in
-            defer { firstChunk.signal() }
-            guard let self = self else { return }
-            do {
-                try await self.loadModel()
-                try Task.checkCancellation()
-                self.logger.notice("Synthesizing voice \(voiceId, privacy: .public)")
-                await self.synthesizeSegmentsStreaming(segmentsCopy, voiceId: voiceId, into: buffer, firstChunk: firstChunk)
-            } catch is CancellationError {
-                buffer.reset()
-            } catch {
-                self.logger.error("Model initialization failed: \(error.localizedDescription, privacy: .public)")
-                buffer.markFailed(error: error)
-            }
-        }
-        currentSynthesisTask = task
-        let ready = firstChunk.wait(timeout: .now() + 3) == .success
-        logger.notice("Request prebuffer ready: \(ready)")
-    }
-
-    /// Synthesize segments into streaming buffer
-    private func synthesizeSegmentsStreaming(
-        _ segments: [SSMLParser.SynthesisSegment],
-        voiceId: String,
-        into buffer: StreamingAudioBuffer,
-        firstChunk: DispatchSemaphore
-    ) async {
-        do {
-            var signalled = false
-            func signalFirstChunk() {
-                if !signalled {
-                    signalled = true
-                    firstChunk.signal()
+    // Never hold a Swift pointer over an await. Only the producer yields on a
+    // full ring. A slow host cannot cause an unbounded queue of MLX arrays.
+    func submit(_ id: UInt64, audio: [Float]?, count: Int, last: Bool) async throws {
+        var offset = 0
+        while offset < count {
+            try Task.checkCancellation()
+            let size = UInt32(min(count - offset, 16384))
+            let final = last && offset + Int(size) == count
+            let accepted: Int64
+            if let audio = audio {
+                accepted = audio.withUnsafeBufferPointer { p in
+                    kv_write(raw, id, p.baseAddress!.advanced(by: offset), size, final)
                 }
+            } else {
+                accepted = kv_write(raw, id, nil, size, false)
             }
+            guard accepted >= 0 else { throw CancellationError() }
+            if accepted == 0 {
+                try await Task.sleep(nanoseconds: 2_000_000)
+            } else {
+                offset += Int(accepted)
+            }
+        }
+    }
 
-            for segment in segments {
-                // Check for cancellation
+    func produce(_ id: UInt64, resource: URL?, voice: String, ssml: String) async {
+        do {
+            try Task.checkCancellation()
+            let segments = SSMLParser.parse(ssml)
+            guard let resource = resource,
+                  FileManager.default.isReadableFile(atPath: resource.appendingPathComponent("kokoro-v1_0.safetensors").path)
+            else { throw KokoroEngineError.modelNotLoaded }
+            try await KokoroEngine.shared.loadModel(from: resource)
+            var partNumber = 0
+            for (index, segment) in segments.enumerated() {
                 try Task.checkCancellation()
-
-                // Handle pause before segment
-                if segment.pauseBefore > 0 {
-                    let clampedPause = min(Float(segment.pauseBefore), StreamingAudioBuffer.maxPauseDuration)
-                    let silenceFrames = Int(clampedPause * Float(Constants.sampleRate))
-
-                    // Validate frame count
-                    guard silenceFrames > 0 && silenceFrames < Int.max / 2 else {
-                        continue // Skip invalid pause
-                    }
-
-                    let shouldContinue = await buffer.enqueue(.silence(frameCount: silenceFrames))
-                    if !shouldContinue { return } // Buffer was reset
-                    signalFirstChunk()
-                }
-
-                // Skip empty text
                 let text = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !text.isEmpty else { continue }
-
-                // Check for cancellation before expensive synthesis
-                try Task.checkCancellation()
-
-                var pending = [text]
-                while let part = pending.popLast() {
+                let pause = segment.pauseBefore
+                if pause.isFinite && pause > 0 {
+                    let frames = Int(min(pause, 30) * Constants.sampleRate)
+                    try await submit(id, audio: nil, count: frames, last: false)
+                }
+                var pending = Array(ReadingPlan.parts(text, opening: partNumber == 0).reversed())
+                while let source = pending.popLast() {
                     try Task.checkCancellation()
-                    let audio: [Float]
+                    let part = source.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !part.isEmpty else { continue }
+                    let started = DispatchTime.now().uptimeNanoseconds
+                    let samples: [Float]
                     do {
-                        audio = try await KokoroEngine.shared.generateAudio(
-                            text: part, voiceId: voiceId, speed: segment.rate
-                        )
+                        // Leave margin for short initial inference. The engine still
+                        // enforces its absolute 510-token maximum on every retry.
+                        let budget = partNumber == 0 ? 240 : 384
+                        samples = try await KokoroEngine.shared.generateAudio(
+                            text: part, voiceId: voice, speed: segment.rate, tokenLimit: budget)
                     } catch KokoroEngineError.tooManyTokens {
-                        guard let (left, right) = Self.splitOversizedText(part) else {
+                        guard let (left, right) = ReadingPlan.retry(part) else {
                             throw KokoroEngineError.tooManyTokens
                         }
                         pending.append(right)
@@ -356,377 +110,177 @@ public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit,
                         continue
                     }
                     try Task.checkCancellation()
-                    guard !audio.isEmpty else { continue }
-
-                    // Validate audio samples (replace NaN/Inf with silence)
-                    let validated = audio.map { sample -> Float in
-                        if sample.isNaN || sample.isInfinite {
-                            return 0.0
-                        }
-                        return sample
+                    guard !samples.isEmpty else { continue }
+                    partNumber += 1
+                    let generated = DispatchTime.now().uptimeNanoseconds
+                    // Distinguish model-generated quiet from host supply gaps.
+                    var quiet = 0
+                    var longestQuiet = 0
+                    for value in samples {
+                        quiet = abs(value) < 0.00001 ? quiet + 1 : 0
+                        if quiet > longestQuiet { longestQuiet = quiet }
                     }
-
-                    // Split if oversized (prevents poll-wait deadlock for huge segments)
-                    if validated.count > Self.maxChunkSize {
-                        // Split into multiple chunks
-                        var offset = 0
-                        while offset < validated.count {
-                            let end = min(offset + Self.maxChunkSize, validated.count)
-                            let chunk = Array(validated[offset..<end])
-                            let shouldContinue = await buffer.enqueue(.audio(chunk))
-                            if !shouldContinue { return } // Buffer was reset
-                            signalFirstChunk()
-                            offset = end
-                        }
-                    } else {
-                        // Normal case: enqueue as single chunk
-                        let shouldContinue = await buffer.enqueue(.audio(validated))
-                        if !shouldContinue { return } // Buffer was reset
-                        signalFirstChunk()
-                    }
+                    let last = index == segments.count - 1 && pending.isEmpty
+                    try await submit(id, audio: samples, count: samples.count, last: last)
+                    let sent = DispatchTime.now().uptimeNanoseconds
+                    let ms = (generated - started) / 1_000_000
+                    let queueMS = (sent - generated) / 1_000_000
+                    log.notice("request=\(id) part=\(partNumber) frames=\(samples.count) inferenceMs=\(ms) submitMs=\(queueMS) quietFrames=\(longestQuiet)")
                 }
             }
-
-            logger.notice("Synthesis generation complete")
-            buffer.markComplete()
-
+            kv_end(raw, id, false)
+            report(id, event: "generated")
         } catch is CancellationError {
-            // Clean exit on cancellation
-            print("KokoroSynthesisAudioUnit: Synthesis cancelled")
+            // Idempotent if cancellation already retired this generation.
+            kv_end(raw, id, true)
         } catch {
-            logger.error("Synthesis failed: \(error.localizedDescription, privacy: .public)")
-            buffer.markFailed(error: error)
+            kv_end(raw, id, true)
+            let kind = String(describing: type(of: error))
+            log.error("request=\(id) synthesis failed type=\(kind, privacy: .public)")
         }
     }
+}
 
-    /// Split only after the model's actual phoneme token check rejects input.
-    /// Prefer sentence punctuation near the midpoint, then whitespace, then a
-    /// grapheme boundary for an unusually long unbroken token. Never drop text.
-    private static func splitOversizedText(_ text: String) -> (String, String)? {
-        let chars = Array(text)
-        guard chars.count > 1 else { return nil }
-        let middle = chars.count / 2
-        let lower = max(1, chars.count / 4)
-        let upper = min(chars.count - 1, chars.count - lower)
-        let candidates = lower...upper
-        let sentence = candidates.filter { i in
-            ".!?。！？".contains(chars[i - 1]) && chars[i].isWhitespace
-        }
-        let whitespace = candidates.filter { chars[$0].isWhitespace }
-        let cut = sentence.min(by: { abs($0 - middle) < abs($1 - middle) })
-            ?? whitespace.min(by: { abs($0 - middle) < abs($1 - middle) })
-            ?? middle
-        let left = String(chars[..<cut])
-        let right = String(chars[cut...])
-        guard !left.isEmpty, !right.isEmpty else { return nil }
-        return (left, right)
+@available(macOS 13.0, iOS 16.0, *)
+public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit, @unchecked Sendable {
+    private let stream: RenderStorage
+    private var buses: AUAudioUnitBusArray!
+    private let control = NSLock()
+    private var generation: UInt64 = 0
+    private var producer: Task<Void, Never>?
+    private var observer: Task<Void, Never>?
+
+    public override init(componentDescription: AudioComponentDescription,
+                         options: AudioComponentInstantiationOptions = []) throws {
+        stream = try RenderStorage()
+        try super.init(componentDescription: componentDescription, options: options)
+        guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32,
+                                         sampleRate: Constants.sampleRate, channels: 1,
+                                         interleaved: false) else { throw KokoroEngineError.invalidAudioFormat }
+        let bus = try AUAudioUnitBus(format: format)
+        buses = AUAudioUnitBusArray(audioUnit: self, busType: .output, busses: [bus])
     }
 
-    /// Cancel the current speech request
+    public override var outputBusses: AUAudioUnitBusArray { buses }
+
+    public override func allocateRenderResources() throws {
+        let f = buses[0].format
+        guard f.channelCount == 1, f.commonFormat == .pcmFormatFloat32,
+              f.sampleRate == Constants.sampleRate,
+              maximumFramesToRender <= RenderStorage.scratchFrames else {
+            throw KokoroEngineError.invalidAudioFormat
+        }
+        try super.allocateRenderResources()
+        kv_mode(stream.raw, isRenderingOffline)
+    }
+
+    public override var isRenderingOffline: Bool {
+        didSet { kv_mode(stream.raw, isRenderingOffline) }
+    }
+
+    public override var speechVoices: [AVSpeechSynthesisProviderVoice] {
+        get {
+            let catalogue = Constants.availableVoices.filter { Constants.packagedVoiceIds.contains($0.id) }
+            stream.log.notice("Provider catalogue: \(catalogue.count) voices")
+            return catalogue.map { item in
+                let config = VoiceConfiguration(from: item, isEnabled: true)
+                return AVSpeechSynthesisProviderVoice(name: config.displayName, identifier: config.identifier,
+                    primaryLanguages: [config.language], supportedLanguages: [config.language])
+            }
+        }
+        set { /* Fixed, verified catalogue. */ }
+    }
+
+    public override func synthesizeSpeechRequest(_ request: AVSpeechSynthesisProviderRequest) {
+        control.lock()
+        retire()
+        generation &+= 1
+        if generation == 0 { generation = 1 }
+        let id = generation
+        let storage = stream
+        let ssml = request.ssmlRepresentation
+        let voice = request.voice.identifier.replacingOccurrences(of: Constants.voiceIdentifierPrefix, with: "")
+        let url = Bundle(for: type(of: self)).resourceURL
+        let offline = isRenderingOffline
+        kv_mode(storage.raw, offline)
+        kv_begin(storage.raw, id)
+        storage.log.notice("request=\(id) voice=\(voice, privacy: .public) offline=\(offline) chars=\(ssml.count)")
+        producer = Task.detached(priority: .userInitiated) {
+            await storage.produce(id, resource: url, voice: voice, ssml: ssml)
+        }
+        observer = Task.detached(priority: .utility) {
+            var previous: UInt64 = 0
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 250_000_000) } catch { return }
+                var stats = KVStats()
+                guard kv_stats(storage.raw, id, &stats) else { return }
+                if stats.finalNS != 0 { storage.report(id, event: "drained"); return }
+                if stats.padding != previous {
+                    storage.report(id, event: "underrun")
+                    previous = stats.padding
+                }
+            }
+        }
+        control.unlock()
+
+        // Offline hosts can wait for subsequent samples at render time.
+        // Otherwise prepare a bounded request or one minute of look-ahead.
+        // The wall budget is a control-thread fail-safe, never a render wait.
+        kv_prime(storage.raw, id, 60 * RenderStorage.sampleRate, 8000)
+        storage.report(id, event: "primed")
+    }
+
+    private func retire() {
+        if producer != nil { stream.report(generation, event: "retired") }
+        kv_cancel(stream.raw)
+        producer?.cancel()
+        observer?.cancel()
+        producer = nil
+        observer = nil
+    }
+
     public override func cancelSpeechRequest() {
-        print("KokoroSynthesisAudioUnit: Cancelling speech request")
-        cancelCurrentSynthesis()
-        clearPendingRequests()
+        control.lock()
+        retire()
+        control.unlock()
     }
 
-    /// Cancel current synthesis (thread-safe)
-    private func cancelCurrentSynthesis() {
-        // Get current task/buffer and clear all state atomically
-        let (task, buffer) = withStateLock { () -> (Task<Void, Never>?, StreamingAudioBuffer?) in
-            let t = _currentSynthesisTask
-            let b = _activeStreamingBuffer
-            _currentSynthesisTask = nil
-            _activeStreamingBuffer = nil
-            // Also clear legacy state atomically
-            _legacyBuffer = nil
-            _legacyFramePosition = 0
-            _legacySynthesisCompletedEmpty = false
-            return (t, b)
-        }
-
-        // Cancel outside the lock
-        task?.cancel()
-        buffer?.reset()
-
-        currentRequest = nil
+    public override func reset() {
+        cancelSpeechRequest()
+        super.reset()
     }
 
-    // MARK: - Audio Rendering
+    public override func deallocateRenderResources() {
+        cancelSpeechRequest()
+        super.deallocateRenderResources()
+    }
 
-    /// Internal render block that provides audio to the system
+    deinit {
+        kv_cancel(stream.raw)
+        producer?.cancel()
+        observer?.cancel()
+    }
+
     public override var internalRenderBlock: AUInternalRenderBlock {
-        return { [weak self] actionFlags, timestamp, frameCount, outputBusNumber, outputAudioBufferList, _, _ in
-            guard let self = self else {
+        let storage = stream
+        return { flags, _, count, bus, buffers, _, _ in
+            guard bus == 0, count <= RenderStorage.scratchFrames else { return kAudio_ParamError }
+            let list = UnsafeMutableAudioBufferListPointer(buffers)
+            guard list.count == 1 else { return kAudio_ParamError }
+            let bytes = count * UInt32(MemoryLayout<Float>.stride)
+            if list[0].mData == nil {
+                list[0].mData = UnsafeMutableRawPointer(storage.scratch)
+            } else if list[0].mDataByteSize < bytes {
                 return kAudio_ParamError
             }
-
-            // Get output buffer pointer
-            let outputPtr = UnsafeMutableAudioBufferListPointer(outputAudioBufferList)
-            guard outputPtr.count > 0,
-                  let output = outputPtr[0].mData?.assumingMemoryBound(to: Float32.self) else {
-                return kAudio_ParamError
+            guard let out = list[0].mData?.assumingMemoryBound(to: Float.self) else { return kAudio_ParamError }
+            let read = kv_render(storage.raw, out, count, flags.pointee.rawValue)
+            list[0].mDataByteSize = bytes
+            if read.complete && !read.stale && kv_current(storage.raw, read.generation) {
+                flags.pointee.insert(.offlineUnitRenderAction_Complete)
             }
-
-            // Try streaming mode first
-            if let buffer = self.activeStreamingBuffer {
-                return self.renderStreaming(buffer: buffer, output: output, frameCount: frameCount, actionFlags: actionFlags)
-            }
-
-            // Fall back to legacy mode
-            return self.renderLegacy(output: output, frameCount: frameCount, actionFlags: actionFlags)
-        }
-    }
-
-    /// Render using streaming buffer
-    private func renderStreaming(
-        buffer: StreamingAudioBuffer,
-        output: UnsafeMutablePointer<Float32>,
-        frameCount: AVAudioFrameCount,
-        actionFlags: UnsafeMutablePointer<AudioUnitRenderActionFlags>
-    ) -> OSStatus {
-        // Wait for minimum buffer before starting playback
-        // Consume available frames without repeatedly imposing a startup threshold.
-
-        // Read frames from streaming buffer (never blocks)
-        let result = buffer.readFrames(into: output, count: frameCount)
-
-        // Fill remainder with silence if underrun
-        if result.framesRead < frameCount {
-            let remaining = frameCount - result.framesRead
-            vDSP_vclr(output + Int(result.framesRead), 1, vDSP_Length(remaining))
-        }
-
-        // TTFA tracking (RT-safe: set flag, dispatch callback off RT thread)
-        #if DEBUG
-        if result.wasSpeech && !self.hasEmittedFirstSpeech {
-            self.hasEmittedFirstSpeech = true
-            if let callback = self.onFirstSpeechFrame {
-                // Capture callback in a Sendable wrapper for dispatch
-                let callbackCopy = callback
-                DispatchQueue.main.async { @Sendable in
-                    callbackCopy()
-                }
-            }
-        }
-        #endif
-
-        // Signal completion when synthesis done AND buffer empty
-        if result.isComplete {
-            actionFlags.pointee.insert(.offlineUnitRenderAction_Complete)
-
-            if result.hadError {
-                print("KokoroSynthesisAudioUnit: Completed with synthesis error")
-            } else {
-                print("KokoroSynthesisAudioUnit: Streaming playback complete")
-            }
-
-            // Clean up reference
-            withStateLock {
-                if _activeStreamingBuffer === buffer { _activeStreamingBuffer = nil }
-            }
-        }
-
-        return noErr
-    }
-
-    /// Render using legacy buffer (non-streaming fallback)
-    /// Note: Batches lock acquisitions to minimize RT thread contention
-    private func renderLegacy(
-        output: UnsafeMutablePointer<Float32>,
-        frameCount: AVAudioFrameCount,
-        actionFlags: UnsafeMutablePointer<AudioUnitRenderActionFlags>
-    ) -> OSStatus {
-        // Phase 1: Read all state in single lock acquisition
-        let (buffer, framePos, completedEmpty) = withStateLock {
-            (_legacyBuffer, _legacyFramePosition, _legacySynthesisCompletedEmpty)
-        }
-
-        // Check if synthesis completed with empty result
-        if completedEmpty {
-            vDSP_vclr(output, 1, vDSP_Length(frameCount))
-            actionFlags.pointee.insert(.offlineUnitRenderAction_Complete)
-            withStateLock { _legacySynthesisCompletedEmpty = false }
-            print("KokoroSynthesisAudioUnit: Empty synthesis complete (legacy)")
             return noErr
         }
-
-        // Check if we have audio to output
-        guard let buffer = buffer,
-              let sourceChannelData = buffer.floatChannelData?[0] else {
-            // No audio ready - output silence
-            vDSP_vclr(output, 1, vDSP_Length(frameCount))
-            return noErr
-        }
-
-        let bufferLength = AVAudioFramePosition(buffer.frameLength)
-
-        // Calculate frames to copy
-        let framesRemaining = bufferLength - framePos
-        let framesToCopy = min(AVAudioFramePosition(frameCount), framesRemaining)
-
-        // Phase 2: Bulk copy OUTSIDE the lock (RT-safe)
-        if framesToCopy > 0 {
-            let srcPtr = sourceChannelData + Int(framePos)
-            memcpy(output, srcPtr, Int(framesToCopy) * MemoryLayout<Float>.size)
-        }
-
-        // Fill remainder with silence
-        if framesToCopy < frameCount {
-            let remaining = UInt32(frameCount) - UInt32(framesToCopy)
-            vDSP_vclr(output + Int(framesToCopy), 1, vDSP_Length(remaining))
-        }
-
-        // Phase 3: Update position and check completion in single lock
-        let newFramePos = framePos + framesToCopy
-        let isComplete = newFramePos >= bufferLength
-
-        withStateLock {
-            _legacyFramePosition = newFramePos
-            if isComplete {
-                _legacyBuffer = nil
-                _legacyFramePosition = 0
-            }
-        }
-
-        if isComplete {
-            actionFlags.pointee.insert(.offlineUnitRenderAction_Complete)
-            print("KokoroSynthesisAudioUnit: Playback complete (legacy)")
-        }
-
-        return noErr
-    }
-
-    // MARK: - Legacy Synthesis (Non-streaming fallback)
-
-    /// Handle synthesis request in legacy (non-streaming) mode
-    private func synthesizeSpeechRequestLegacy(_ speechRequest: AVSpeechSynthesisProviderRequest) {
-        print("KokoroSynthesisAudioUnit: Using legacy synthesis mode")
-
-        // Reset buffer state atomically
-        withStateLock {
-            _legacyBuffer = nil
-            _legacyFramePosition = 0
-            _legacySynthesisCompletedEmpty = false
-        }
-
-        // Extract data from request
-        let ssml = speechRequest.ssmlRepresentation
-        let voiceIdentifier = speechRequest.voice.identifier
-
-        // Process synthesis using dispatch queue
-        synthesisQueue.async { [self] in
-            Task {
-                do {
-                    try await self.loadModel()
-                    await self.performSynthesisLegacy(ssml: ssml, voiceIdentifier: voiceIdentifier)
-                } catch {
-                    self.logger.error("Legacy initialization failed: \(error.localizedDescription, privacy: .public)")
-                    self.withStateLock { self._legacySynthesisCompletedEmpty = true }
-                }
-            }
-        }
-    }
-
-    /// Perform the actual speech synthesis (legacy mode)
-    private func performSynthesisLegacy(ssml: String, voiceIdentifier: String) async {
-        // Parse SSML
-        let segments = SSMLParser.parse(ssml)
-
-        // Extract voice ID from identifier
-        let voiceId = voiceIdentifier.replacingOccurrences(of: Constants.voiceIdentifierPrefix, with: "")
-
-        print("KokoroSynthesisAudioUnit: Synthesizing (legacy) for voice: \(voiceId)")
-        print("KokoroSynthesisAudioUnit: SSML segments: \(segments.count)")
-
-        var allAudio: [Float] = []
-
-        for segment in segments {
-            // Add pause/silence before segment if needed
-            if segment.pauseBefore > 0 {
-                let silence = await KokoroEngine.shared.generateSilence(duration: segment.pauseBefore)
-                allAudio.append(contentsOf: silence)
-            }
-
-            // Skip empty text segments
-            let text = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else {
-                continue
-            }
-
-            // Generate speech audio
-            do {
-                var pending = [text]
-                while let part = pending.popLast() {
-                    try Task.checkCancellation()
-                    do {
-                        let audio = try await KokoroEngine.shared.generateAudio(
-                            text: part, voiceId: voiceId, speed: segment.rate
-                        )
-                        allAudio.append(contentsOf: audio)
-                    } catch KokoroEngineError.tooManyTokens {
-                        guard let (left, right) = Self.splitOversizedText(part) else {
-                            throw KokoroEngineError.tooManyTokens
-                        }
-                        pending.append(right)
-                        pending.append(left)
-                    }
-                }
-            } catch {
-                print("KokoroSynthesisAudioUnit: Synthesis error: \(error)")
-                withStateLock { _legacySynthesisCompletedEmpty = true }
-                return
-            }
-        }
-
-        // Handle empty result
-        guard !allAudio.isEmpty else {
-            print("KokoroSynthesisAudioUnit: No audio generated (legacy)")
-            withStateLock { _legacySynthesisCompletedEmpty = true }
-            return
-        }
-
-        // Create audio buffer
-        let buffer = createAudioBuffer(from: allAudio)
-
-        // Update buffer atomically
-        withStateLock {
-            _legacyBuffer = buffer
-            _legacyFramePosition = 0
-        }
-
-        print("KokoroSynthesisAudioUnit: Audio buffer ready (legacy), \(allAudio.count) samples")
-    }
-
-    // MARK: - Audio Buffer Creation
-
-    /// Create an AVAudioPCMBuffer from Float32 samples
-    private func createAudioBuffer(from samples: [Float]) -> AVAudioPCMBuffer? {
-        guard let format = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: Constants.sampleRate,
-            channels: AVAudioChannelCount(Constants.channelCount),
-            interleaved: false
-        ) else {
-            print("KokoroSynthesisAudioUnit: Failed to create audio format")
-            return nil
-        }
-
-        let frameCount = AVAudioFrameCount(samples.count)
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else {
-            print("KokoroSynthesisAudioUnit: Failed to create PCM buffer")
-            return nil
-        }
-
-        buffer.frameLength = frameCount
-
-        if let channelData = buffer.floatChannelData?[0] {
-            // Bulk copy
-            samples.withUnsafeBufferPointer { srcPtr in
-                _ = memcpy(channelData, srcPtr.baseAddress!, samples.count * MemoryLayout<Float>.size)
-            }
-        }
-
-        return buffer
     }
 }
 

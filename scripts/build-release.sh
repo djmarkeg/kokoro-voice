@@ -1,4 +1,3 @@
-
 #!/bin/bash
 # build-release.sh
 # KokoroVoice standalone distribution
@@ -68,6 +67,16 @@ if ! xcodebuild \
 fi
 
 echo "COMPILATION SUCCESSFUL"
+
+# Preserve the dependency pins actually selected by Xcode for review.
+xcodebuild -version > "$DIST_DIR/Toolchain.txt"
+xcrun swiftc --version >> "$DIST_DIR/Toolchain.txt"
+LOCKFILE="$PROJECT_DIR/KokoroVoice.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+if [ -s "$LOCKFILE" ]; then
+    cp "$LOCKFILE" "$DIST_DIR/Package.resolved"
+else
+    echo "No resolved dependency file found in the generated project." >> "$DIST_DIR/Toolchain.txt"
+fi
 
 # Locate compiled application
 APP_PATH="$PRODUCTS_DIR/KokoroVoice.app"
@@ -393,6 +402,28 @@ if [ -f "$RESOURCES_DEST/Resources/kokoro-v1_0.safetensors" ]; then
     rm -f "$RESOURCES_DEST/Resources/kokoro-v1_0.safetensors"
 fi
 
+# Bind checks to named voice files. Use the existing download manifest as
+# the sole source of voice hashes, then verify the final extension copy.
+{
+    printf '%s  kokoro-v1_0.safetensors\n' "$MODEL_HASH"
+    awk 'length($1)==64 && $1 ~ /^[0-9a-f]+$/ && $2 ~ /^[ab][fm]_[a-z]+$/ {
+        print $1 "  voices/" $2 ".safetensors"
+    }' "$SCRIPT_DIR/download-models.sh"
+} > "$DIST_DIR/Models.sha256"
+[ "$(wc -l < "$DIST_DIR/Models.sha256" | tr -d ' ')" = 19 ] || die "Voice manifest incomplete"
+(cd "$EXT_RES" && shasum -a 256 -c "$DIST_DIR/Models.sha256")
+(cd "$RESOURCES_DEST" && shasum -a 256 -c "$DIST_DIR/Models.sha256")
+
+# Set both bundle versions before signing. Include the actual Git revision
+# in the DMG filename and in the app even for CI checkouts without tags.
+REVISION=$(git rev-parse --short=12 HEAD 2>/dev/null || echo local)
+BUILD=$(python3 -c 'import datetime as d; t=d.datetime.now(d.timezone.utc); print(f"{(t.date()-d.date(2020,1,1)).days}.{t.hour}.{t.minute}")')
+for bundle in "$DIST_APP" "$EXTENSION"; do
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 1.0.1" "$bundle/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD" "$bundle/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Add :KokoroRevision string $REVISION" "$bundle/Contents/Info.plist"
+done
+
 # Sign application after all resources are embedded
 echo ""
 echo "Applying ad hoc code signatures..."
@@ -453,7 +484,7 @@ codesign --verify --deep --strict --verbose=2 "$DIST_APP"
 echo "CODE SIGNATURE VALIDATION PASSED"
 
 # Create version information
-echo "1.0.0" > "$DIST_DIR/VERSION"
+echo "1.0.1-$BUILD-$REVISION" > "$DIST_DIR/VERSION"
 date "+%Y-%m-%d %H:%M:%S" > "$DIST_DIR/BUILD_DATE"
 
 # Final build summary

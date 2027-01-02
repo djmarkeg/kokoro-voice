@@ -248,7 +248,7 @@ public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit,
         // Offline hosts can wait for subsequent samples at render time.
         // Otherwise prepare a bounded request or one minute of look-ahead.
         // The wall budget is a control-thread fail-safe, never a render wait.
-        kv_prime(storage.raw, id, 60 * RenderStorage.sampleRate, 8000)
+        kv_prime(storage.raw, id, 60 * RenderStorage.sampleRate, 20000)
         storage.report(id, event: "primed")
     }
 

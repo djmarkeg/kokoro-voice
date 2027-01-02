@@ -214,7 +214,7 @@ void kv_prime(KVStream *s, uint64_t g, uint32_t target, uint32_t budgetMS) {
     while (g && s->generation == g) {
         uint64_t end = s->published, now = nowNS();
         if ((end & END_BIT) || end - s->consumed == s->capacity || now >= until) break;
-        if (s->firstAudio < end && (s->offline || end >= target)) break;
+        if (s->firstAudio < end && end >= target) break;
         if (waitData(s, until - now)) break;
     }
     pthread_mutex_unlock(&s->lock);

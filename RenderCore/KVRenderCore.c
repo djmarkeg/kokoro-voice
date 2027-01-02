@@ -26,7 +26,7 @@ struct KVStream {
     pthread_cond_t data;
     _Atomic bool offline, reading;
     _Atomic uint64_t generation, published, consumed;
-    _Atomic uint64_t padding, longest, tail, calls, waits, firstPull, firstSpeech, final, stalls;
+    _Atomic uint64_t padding, longest, tail, calls, waits, firstPull, firstSpeech, final, stalls, maxWaitNS;
     _Atomic uint32_t flags;
     uint64_t started, pauses, gap;
     _Atomic uint64_t firstAudio;
@@ -34,6 +34,51 @@ struct KVStream {
     uint32_t capacity, peak;
     float samples[];
 };
+
+// Producer only. A near-zero run can be anywhere in a phrase. Only the
+// actual outer margins of a request qualify for conservative shortening.
+KVEdges kv_condition(float *x, size_t n, bool opening, bool closing) {
+    KVEdges e = {0};
+    if (!x || !n) return e;
+    const float threshold = 0.00001f; // -100 dBFS
+    const size_t guard = 2400, limit = 2400; // keep 100 ms, remove at most 100 ms at 24 kHz
+    size_t run = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (!isfinite(x[i])) {
+            ++e.invalid;
+            x[i] = 0;
+        }
+        if (fabsf(x[i]) > 1.0f) ++e.overRange;
+        run = fabsf(x[i]) < threshold ? run + 1 : 0;
+        if (run == i + 1) e.leading = run;
+        if (run > e.longest) e.longest = run;
+    }
+    e.trailing = run;
+    if (e.leading == n) return e;
+    if (!e.invalid && opening && e.leading > guard) {
+        e.skip = e.leading - guard;
+        if (e.skip > limit) e.skip = limit;
+    }
+    if (!e.invalid && closing && e.trailing > guard) {
+        e.drop = e.trailing - guard;
+        if (e.drop > limit) e.drop = limit;
+    }
+    // Smooth only an exposed non-zero endpoint. No overlap or removal of
+    // interior samples. Never run this on individual ring writes or pulls.
+    size_t first = e.skip, last = n - e.drop - 1;
+    if (last - first + 1 < 96) return e;
+    e.fadeIn = fabsf(x[first]) >= threshold;
+    e.fadeOut = fabsf(x[last]) >= threshold;
+    if (e.fadeIn || e.fadeOut) {
+        for (size_t i = 0; i < 48; ++i) {
+            float u = (float)i / 47.0f;
+            float gain = u * u * (3.0f - 2.0f * u);
+            if (e.fadeIn) x[first + i] *= gain;
+            if (e.fadeOut) x[last - i] *= gain;
+        }
+    }
+    return e;
+}
 
 static uint64_t nowNS(void) {
     struct timespec t;
@@ -113,6 +158,7 @@ void kv_begin(KVStream *s, uint64_t g) {
     s->calls = 0;
     s->waits = 0;
     s->stalls = 0;
+    s->maxWaitNS = 0;
     s->flags = 0;
     s->firstPull = 0;
     s->firstSpeech = 0;
@@ -181,7 +227,7 @@ bool kv_stats(KVStream *s, uint64_t g, KVStats *v) {
         *v = (KVStats){
             .produced = s->published & ~END_BIT, .consumed = s->consumed,
             .pauses = s->pauses, .padding = s->padding, .longestGap = s->longest,
-            .tail = s->tail, .calls = s->calls, .waits = s->waits, .stalls = s->stalls,
+            .tail = s->tail, .calls = s->calls, .waits = s->waits, .stalls = s->stalls, .maxWaitNS = s->maxWaitNS,
             .firstPullNS = s->firstPull, .firstSpeechNS = s->firstSpeech,
             .finalNS = s->final, .elapsedNS = nowNS() - s->started,
             .flags = s->flags, .peak = s->peak, .offline = s->offline,
@@ -196,7 +242,7 @@ static bool waitOffline(KVStream *s, uint64_t g, uint64_t prior) {
     pthread_mutex_lock(&s->lock);
     // A host can serialise cancellation behind a render. Bound each wait,
     // but never discard pending speech or signal false EOF on a slow part.
-    const uint64_t until = nowNS() + KV_STALL_NS;
+    const uint64_t start = nowNS(), until = start + KV_STALL_NS;
     bool ready = true;
     while (s->offline && s->generation == g && s->published == prior) {
         ++s->waits;
@@ -208,6 +254,8 @@ static bool waitOffline(KVStream *s, uint64_t g, uint64_t prior) {
             break;
         }
     }
+    const uint64_t elapsed = nowNS() - start;
+    if (elapsed > s->maxWaitNS) s->maxWaitNS = elapsed;
     pthread_mutex_unlock(&s->lock);
     return ready;
 }

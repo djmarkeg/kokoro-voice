@@ -2,6 +2,7 @@
 #define KV_RENDER_CORE_H
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 
 // One audio unit, one render consumer. All counts are mono frames.
 typedef struct KVStream KVStream;
@@ -13,11 +14,18 @@ typedef struct {
 } KVRead;
 typedef struct {
     uint64_t produced, consumed, pauses, padding, longestGap, tail;
-    uint64_t calls, waits, stalls, firstPullNS, firstSpeechNS, finalNS, elapsedNS;
+    uint64_t calls, waits, stalls, maxWaitNS, firstPullNS, firstSpeechNS, finalNS, elapsedNS;
     uint32_t flags, peak;
     bool offline, finished, failed;
 } KVStats;
 
+typedef struct {
+    size_t leading, trailing, longest, skip, drop, invalid, overRange;
+    bool fadeIn, fadeOut;
+} KVEdges;
+
+// Operates on a complete mono 24 kHz model phrase, before enqueueing.
+KVEdges kv_condition(float *samples, size_t count, bool opening, bool closing);
 KVStream *kv_create(uint32_t capacity);
 void kv_destroy(KVStream *stream);
 void kv_mode(KVStream *stream, bool offline);

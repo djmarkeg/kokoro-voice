@@ -6,6 +6,7 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/KokoroVoice-check.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 for file in scripts/*.sh Validation/*.sh; do /bin/bash -n "$file"; done
 python3 Validation/CheckSources.py
+python3 Validation/timing.py --test
 python3 Validation/InstallerTests.py
 cc -pthread -O2 -Wall -Wextra -Werror -pedantic -std=c11 \
     -DKV_TEST_STALL -DKV_STALL_NS=200000000 -IRenderCore/include \
@@ -16,9 +17,13 @@ if [ "$(uname -s)" = Darwin ]; then
     # Use the installed command line tools. MLX is deliberately absent here.
     sdk=$(xcrun --sdk macosx --show-sdk-path)
     swift=(xcrun swiftc -sdk "$sdk" -target arm64-apple-macos15.0 -swift-version 5)
-    for file in LocalPackages/kokoro-ios/Sources/KokoroSwift/TTSEngine/KokoroTTS.swift Tests/*/*.swift; do
+    engine=LocalPackages/kokoro-ios/Sources/KokoroSwift/TTSEngine
+    for file in "$engine/KokoroTTS.swift" Tests/*/*.swift; do
         xcrun swiftc -frontend -parse "$file"
     done
+    "${swift[@]}" -O -parse-as-library "$engine/DurationAlignment.swift" \
+        Validation/AlignmentTests.swift -o "$tmp/alignment"
+    "$tmp/alignment"
     "${swift[@]}" -parse-as-library KokoroVoiceExtension/{ReadingPlan,SSMLParser}.swift \
         Validation/ReadingTests.swift -o "$tmp/reading"
     "$tmp/reading"

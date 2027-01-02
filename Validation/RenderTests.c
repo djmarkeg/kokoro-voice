@@ -11,6 +11,62 @@ static void pauseMS(long ms) {
     struct timespec t = {0, ms * 1000000};
     nanosleep(&t, NULL);
 }
+static void edges(void) {
+    float samples[20000] = {0};
+    KVEdges e = kv_condition(NULL, 0, true, true);
+    assert(!e.skip && !e.drop);
+    e = kv_condition(samples, 20000, true, true);
+    assert(e.longest == 20000 && !e.skip && !e.drop);
+    // An internal pause is longer than either margin. Never remove it.
+    samples[5300] = 0.00002f;
+    samples[16999] = -0.25f;
+    e = kv_condition(samples, 20000, false, false);
+    assert(e.leading == 5300 && e.trailing == 3000 && e.longest == 11698);
+    assert(!e.skip && !e.drop && !e.fadeIn && !e.fadeOut);
+    e = kv_condition(samples, 20000, true, false);
+    assert(e.skip == 2400 && e.drop == 0);
+    e = kv_condition(samples, 20000, false, true);
+    assert(e.skip == 0 && e.drop == 600);
+    e = kv_condition(samples, 20000, true, true);
+    assert(e.skip == 2400 && e.drop == 600);
+    assert(samples[5300] == 0.00002f && samples[16999] == -0.25f);
+    // Feed the retained interval through short writes and verify both ends.
+    KVStream *s = kv_create(401);
+    kv_begin(s, 1);
+    size_t sent = e.skip, read = e.skip, end = 20000 - e.drop;
+    for (;;) {
+        float out[311];
+        int64_t n = kv_write(s, 1, samples + sent, (uint32_t)(end-sent), true);
+        assert(n >= 0);
+        sent += (size_t)n;
+        KVRead r = kv_render(s, out, 311, 0);
+        for (uint32_t i=0; i<r.frames; ++i) assert(out[i] == samples[read++]);
+        if (r.complete) break;
+        assert(r.frames == 311);
+    }
+    KVStats stats;
+    assert(kv_stats(s, 1, &stats) && stats.padding == 0 && read == end && sent == end);
+    assert(stats.consumed == 17000 && stats.produced == stats.consumed);
+    kv_destroy(s);
+    samples[90] = NAN;
+    samples[91] = INFINITY;
+    samples[99] = 1.2f;
+    e = kv_condition(samples, 20000, true, true);
+    assert(e.invalid == 2 && e.overRange == 1 && !e.skip && !e.drop);
+    assert(samples[90] == 0 && samples[91] == 0);
+    for (int i=0; i<256; ++i) samples[i] = 0.8f;
+    e = kv_condition(samples, 95, true, true);
+    assert(!e.fadeIn && !e.fadeOut && samples[0] == 0.8f);
+    e = kv_condition(samples, 256, false, false);
+    assert(e.fadeIn && e.fadeOut && samples[0] == 0 && samples[255] == 0);
+    for (int i=47; i<=208; ++i) assert(samples[i] == 0.8f);
+    for (int i=1; i<48; ++i) {
+        assert(samples[i] == samples[255-i] && samples[i] >= samples[i-1]);
+        assert(samples[i] - samples[i-1] < 0.026f);
+    }
+    puts("Waveform margins, internal quiet, fades and partial-write conservation passed");
+}
+
 static void basic(void) {
     KVStream *s = kv_create(8);
     assert(s && !kv_create(0));
@@ -52,7 +108,7 @@ static void basic(void) {
     kv_mode(s,true);
     kv_begin(s,4);
     assert(!kv_render(s,out,2,0).complete);
-    assert(kv_stats(s,4,&v) && v.stalls==1 && v.padding==2 && !v.finished);
+    assert(kv_stats(s,4,&v) && v.stalls==1 && v.maxWaitNS>0 && v.padding==2 && !v.finished);
     assert(kv_write(s,4,a,2,true)==2);
     assert(kv_render(s,out,2,0).complete && out[1]==2);
 #endif
@@ -166,6 +222,7 @@ static void prepared(void) {
 
 int main(void) {
     alarm(20);
+    edges();
     basic();
     prepared();
     exercise(true);

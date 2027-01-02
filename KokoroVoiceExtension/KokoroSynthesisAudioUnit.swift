@@ -40,14 +40,19 @@ private final class RenderStorage: @unchecked Sendable {
             "ms=\(s.elapsedNS / 1_000_000) firstPullMs=\(s.firstPullNS / 1_000_000) " +
             "firstAudioMs=\(s.firstSpeechNS / 1_000_000) finalMs=\(s.finalNS / 1_000_000) " +
             "produced=\(s.produced) consumed=\(s.consumed) pauses=\(s.pauses) peak=\(s.peak) " +
-            "padding=\(s.padding) longestGap=\(s.longestGap) tail=\(s.tail) waits=\(s.waits) stalls=\(s.stalls) " +
+            "padding=\(s.padding) longestGap=\(s.longestGap) tail=\(s.tail) waits=\(s.waits) stalls=\(s.stalls) maxWaitMs=\(s.maxWaitNS / 1_000_000) " +
             "finished=\(s.finished) failed=\(s.failed)"
         log.notice("\(summary, privacy: .public)")
     }
 
     // Never hold a Swift pointer over an await. Only the producer yields on a
     // full ring. A slow host cannot cause an unbounded queue of MLX arrays.
-    func submit(_ id: UInt64, audio: [Float]?, count: Int, last: Bool) async throws {
+    func submit(_ id: UInt64, audio: [Float]?, start: Int = 0, count: Int, last: Bool) async throws {
+        if let audio = audio {
+            guard start >= 0, count >= 0, start <= audio.count, count <= audio.count - start else {
+                throw KokoroEngineError.invalidAudioFormat
+            }
+        }
         var offset = 0
         while offset < count {
             try Task.checkCancellation()
@@ -56,7 +61,7 @@ private final class RenderStorage: @unchecked Sendable {
             let accepted: Int64
             if let audio = audio {
                 accepted = audio.withUnsafeBufferPointer { p in
-                    kv_write(raw, id, p.baseAddress!.advanced(by: offset), size, final)
+                    kv_write(raw, id, p.baseAddress!.advanced(by: start + offset), size, final)
                 }
             } else {
                 accepted = kv_write(raw, id, nil, size, false)
@@ -73,11 +78,16 @@ private final class RenderStorage: @unchecked Sendable {
     func produce(_ id: UInt64, resource: URL?, voice: String, ssml: String) async {
         do {
             try Task.checkCancellation()
+            log.notice("request=\(id) worker started")
             let segments = SSMLParser.parse(ssml)
+            try Task.checkCancellation()
             guard let resource = resource,
                   FileManager.default.isReadableFile(atPath: resource.appendingPathComponent("kokoro-v1_0.safetensors").path)
             else { throw KokoroEngineError.modelNotLoaded }
+            log.notice("request=\(id) awaiting engine segments=\(segments.count)")
             try await KokoroEngine.shared.loadModel(from: resource)
+            try Task.checkCancellation()
+            log.notice("request=\(id) engine ready")
             var partNumber = 0
             for (index, segment) in segments.enumerated() {
                 try Task.checkCancellation()
@@ -94,17 +104,19 @@ private final class RenderStorage: @unchecked Sendable {
                     let part = source.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !part.isEmpty else { continue }
                     let started = DispatchTime.now().uptimeNanoseconds
-                    let samples: [Float]
+                    var samples: [Float]
                     do {
                         // Leave margin for short initial inference. The engine still
                         // enforces its absolute 510-token maximum on every retry.
-                        let budget = partNumber == 0 ? 240 : 384
+                        let budget = partNumber == 0 ? 180 : 384
+                        log.notice("request=\(id) generating part=\(partNumber + 1) chars=\(part.count)")
                         samples = try await KokoroEngine.shared.generateAudio(
                             text: part, voiceId: voice, speed: segment.rate, tokenLimit: budget)
                     } catch KokoroEngineError.tooManyTokens {
                         guard let (left, right) = ReadingPlan.retry(part) else {
                             throw KokoroEngineError.tooManyTokens
                         }
+                        log.notice("request=\(id) retry split chars=\(part.count)")
                         pending.append(right)
                         pending.append(left)
                         continue
@@ -113,19 +125,23 @@ private final class RenderStorage: @unchecked Sendable {
                     guard !samples.isEmpty else { continue }
                     partNumber += 1
                     let generated = DispatchTime.now().uptimeNanoseconds
-                    // Distinguish model-generated quiet from host supply gaps.
-                    var quiet = 0
-                    var longestQuiet = 0
-                    for value in samples {
-                        quiet = abs(value) < 0.00001 ? quiet + 1 : 0
-                        if quiet > longestQuiet { longestQuiet = quiet }
-                    }
                     let last = index == segments.count - 1 && pending.isEmpty
-                    try await submit(id, audio: samples, count: samples.count, last: last)
+                    // Only shorten measured near-zero runs at the request edges.
+                    // SSML breaks and internal phrase timing are left intact.
+                    let opening = partNumber == 1 && index == 0 && pause == 0
+                    let edges = samples.withUnsafeMutableBufferPointer { buffer in
+                        kv_condition(buffer.baseAddress, buffer.count, opening, last)
+                    }
+                    let retained = samples.count - edges.skip - edges.drop
+                    try await submit(id, audio: samples, start: edges.skip, count: retained, last: last)
                     let sent = DispatchTime.now().uptimeNanoseconds
                     let ms = (generated - started) / 1_000_000
                     let queueMS = (sent - generated) / 1_000_000
-                    log.notice("request=\(id) part=\(partNumber) frames=\(samples.count) inferenceMs=\(ms) submitMs=\(queueMS) quietFrames=\(longestQuiet)")
+                    let detail = "request=\(id) part=\(partNumber) frames=\(retained) raw=\(samples.count) " +
+                        "inferenceMs=\(ms) submitMs=\(queueMS) quietFrames=\(edges.longest) " +
+                        "leading=\(edges.leading) trailing=\(edges.trailing) skip=\(edges.skip) drop=\(edges.drop) " +
+                        "fadeIn=\(edges.fadeIn) fadeOut=\(edges.fadeOut) invalid=\(edges.invalid) overRange=\(edges.overRange)"
+                    log.notice("\(detail, privacy: .public)")
                 }
             }
             kv_end(raw, id, false)
@@ -193,7 +209,7 @@ public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit,
 
     public override func synthesizeSpeechRequest(_ request: AVSpeechSynthesisProviderRequest) {
         control.lock()
-        retire()
+        retire(reason: "replacement")
         generation &+= 1
         if generation == 0 { generation = 1 }
         let id = generation
@@ -210,11 +226,17 @@ public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit,
         }
         observer = Task.detached(priority: .utility) {
             var previous: UInt64 = 0
+            var reportedDelay = false
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: 250_000_000) } catch { return }
                 var stats = KVStats()
                 guard kv_stats(storage.raw, id, &stats) else { return }
                 if stats.finalNS != 0 { storage.report(id, event: "drained"); return }
+                // An observation only. No new timeout or audio-path work.
+                if !reportedDelay && stats.produced == 0 && !stats.finished && stats.elapsedNS >= 3_000_000_000 {
+                    reportedDelay = true
+                    storage.report(id, event: "awaiting-first-frames")
+                }
                 if stats.padding != previous {
                     storage.report(id, event: "underrun")
                     previous = stats.padding
@@ -230,8 +252,8 @@ public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit,
         storage.report(id, event: "primed")
     }
 
-    private func retire() {
-        if producer != nil { stream.report(generation, event: "retired") }
+    private func retire(reason: String) {
+        if producer != nil { stream.report(generation, event: "retired reason=\(reason)") }
         kv_cancel(stream.raw)
         producer?.cancel()
         observer?.cancel()
@@ -239,19 +261,23 @@ public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit,
         observer = nil
     }
 
-    public override func cancelSpeechRequest() {
+    private func stop(_ reason: String) {
         control.lock()
-        retire()
+        retire(reason: reason)
         control.unlock()
     }
 
+    public override func cancelSpeechRequest() {
+        stop("cancel")
+    }
+
     public override func reset() {
-        cancelSpeechRequest()
+        stop("reset")
         super.reset()
     }
 
     public override func deallocateRenderResources() {
-        cancelSpeechRequest()
+        stop("deallocate")
         super.deallocateRenderResources()
     }
 

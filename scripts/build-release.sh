@@ -419,7 +419,7 @@ fi
 REVISION=$(git rev-parse --short=12 HEAD 2>/dev/null || echo local)
 BUILD=$(python3 -c 'import datetime as d; t=d.datetime.now(d.timezone.utc); print(f"{(t.date()-d.date(2020,1,1)).days}.{t.hour}.{t.minute}")')
 for bundle in "$DIST_APP" "$EXTENSION"; do
-    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 1.0.1" "$bundle/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 1.0.2" "$bundle/Contents/Info.plist"
     /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD" "$bundle/Contents/Info.plist"
     /usr/libexec/PlistBuddy -c "Add :KokoroRevision string $REVISION" "$bundle/Contents/Info.plist"
 done
@@ -484,7 +484,7 @@ codesign --verify --deep --strict --verbose=2 "$DIST_APP"
 echo "CODE SIGNATURE VALIDATION PASSED"
 
 # Create version information
-echo "1.0.1-$BUILD-$REVISION" > "$DIST_DIR/VERSION"
+echo "1.0.2-$BUILD-$REVISION" > "$DIST_DIR/VERSION"
 date "+%Y-%m-%d %H:%M:%S" > "$DIST_DIR/BUILD_DATE"
 
 # Final build summary

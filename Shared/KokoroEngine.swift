@@ -153,6 +153,8 @@ public actor KokoroEngine {
     /// - Parameter modelPath: Path to the directory containing model files
     /// - Throws: KokoroEngineError if loading fails
     public func loadModel(from modelPath: URL) async throws {
+        // A superseded request may have been waiting to enter the actor.
+        try Task.checkCancellation()
         // Prevent concurrent loading
         guard !isLoading else { return }
         guard !isLoaded else { return }
@@ -317,9 +319,11 @@ public actor KokoroEngine {
                 voice: voiceEmbedding,
                 language: language.kokoroLanguage,
                 text: text,
-                speed: speed, tokenLimit: tokenLimit
+                speed: speed, tokenLimit: tokenLimit, includeTimestamps: false
             )
             return audioBuffer
+        } catch is CancellationError {
+            throw CancellationError()
         } catch KokoroTTS.KokoroTTSError.tooManyTokens {
             throw KokoroEngineError.tooManyTokens
         } catch {

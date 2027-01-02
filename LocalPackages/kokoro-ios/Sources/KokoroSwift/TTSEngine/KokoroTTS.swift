@@ -163,19 +163,22 @@ public final class KokoroTTS {
   ///   - language: Target language for pronunciation
   ///   - text: Input text to synthesize
   ///   - speed: Speech speed multiplier (1.0 = normal, >1.0 = faster, <1.0 = slower)
-  /// - Returns: Array of audio samples as Float values
+  ///   - includeTimestamps: Populate token times if the caller needs them.
+  /// - Returns: Audio samples and optional token times.
   /// - Throws: `KokoroTTSError.tooManyTokens` if text is too long,
   ///           or `G2PProcessorError` if G2P processing fails
-  public func generateAudio(voice: MLXArray, language: Language, text: String, speed: Float = 1.0, tokenLimit: Int = KokoroTTS.Constants.maxTokenCount) throws -> ([Float], [MToken]?) {
+  public func generateAudio(voice: MLXArray, language: Language, text: String, speed: Float = 1.0, tokenLimit: Int = KokoroTTS.Constants.maxTokenCount, includeTimestamps: Bool = true) throws -> ([Float], [MToken]?) {
+    try Task.checkCancellation()
     // Update language if it has changed
     try updateLanguageIfNeeded(language)
 
     // Step 1: Convert text to phonemes
     let (phonemizedText, tokenArray) = try phonemizeText(text)
 
+    try Task.checkCancellation()
     // Step 2: Tokenize and prepare input
     let inputIds = Tokenizer.tokenize(phonemizedText: phonemizedText)
-    guard !inputIds.isEmpty else { return ([], tokenArray) }
+    guard !inputIds.isEmpty else { return ([], includeTimestamps ? tokenArray : nil) }
     guard inputIds.count <= Swift.min(tokenLimit, Constants.maxTokenCount) else {
       throw KokoroTTSError.tooManyTokens
     }
@@ -194,12 +197,13 @@ public final class KokoroTTS {
     )
 
     // Step 5: Predict phoneme durations
-    let (predictedDurations, alignmentTarget) = predictDurations(
+    let (predictedDurations, alignmentTarget) = try predictDurations(
       features: durationFeatures,
       batchSize: paddedInputIds.shape[1],
       speed: speed
     )
 
+    try Task.checkCancellation()
     // Step 6: Generate aligned encodings
     let alignedEncoding = durationFeatures.transposed(0, 2, 1).matmul(alignmentTarget)
 
@@ -210,6 +214,7 @@ public final class KokoroTTS {
     let textEncoding = textEncoder(paddedInputIds, inputLengths: inputLengths, m: textMask)
     let asrFeatures = MLX.matmul(textEncoding, alignmentTarget)
 
+    try Task.checkCancellation()
     // Step 9: Generate audio
     let audio = decoder(
       asr: asrFeatures,
@@ -219,11 +224,14 @@ public final class KokoroTTS {
     )[0]
 
     // Try to predict timestamp of each token if G2P processor returns tokens
-    if let tokenArray {
+    if includeTimestamps, let tokenArray {
       TimestampPredictor.preditTimestamps(tokens: tokenArray, predictionDuration: predictedDurations)
     }
 
-    return (audio[0].asArray(Float.self), tokenArray)
+    try Task.checkCancellation()
+    let samples = audio[0].asArray(Float.self)
+    try Task.checkCancellation()
+    return (samples, includeTimestamps ? tokenArray : nil)
   }
 
   /// Updates the G2P language if it differs from the current language.
@@ -260,7 +268,7 @@ public final class KokoroTTS {
 
     // Create input length tensor
     let inputLengths = MLXArray(paddedInputIds.dim(-1))
-    let inputLengthMax: Int = inputLengths.max().item()
+    let inputLengthMax = paddedInputIdsArray.count
 
     // Create text mask for padding positions
     var textMask = MLXArray(0 ..< inputLengthMax)
@@ -324,7 +332,7 @@ public final class KokoroTTS {
   ///   - batchSize: Size of the input batch
   ///   - speed: Speech speed multiplier
   /// - Returns: Predicted durations and alignment target matrix for duration expansion
-  private func predictDurations(features: MLXArray, batchSize: Int, speed: Float) -> (MLXArray, MLXArray) {
+  private func predictDurations(features: MLXArray, batchSize: Int, speed: Float) throws -> (MLXArray, MLXArray) {
     // Pass through LSTM
     let (lstmOutput, _) = predictorLSTM(features)
 
@@ -335,36 +343,14 @@ public final class KokoroTTS {
     let durationSigmoid = MLX.sigmoid(durationLogits).sum(axis: -1) / speed
     let predictedDurations = MLX.clip(durationSigmoid.round(), min: 1).asType(.int32)[0]
 
-    // Create alignment matrix
-    return (predictedDurations, createAlignmentTarget(durations: predictedDurations, batchSize: batchSize))
-  }
-
-  /// Creates an alignment target matrix from predicted durations. Maps each phoneme to multiple frames based on duration.
-  /// Each row corresponds to a phoneme, and columns represent frames.
-  /// - Parameters:
-  ///   - durations: Predicted duration for each phoneme
-  ///   - batchSize: Size of the input batch
-  /// - Returns: Alignment matrix [batchSize × totalFrames]
-  private func createAlignmentTarget(durations: MLXArray, batchSize: Int) -> MLXArray {
-    // Create indices array by repeating each index according to its duration
-    let indices = MLX.concatenated(
-      durations.enumerated().map { index, duration in
-        let frameCount: Int = duration.item()
-        return MLX.repeated(MLXArray([index]), count: frameCount)
-      }
-    )
-
-    // Create one-hot encoded alignment matrix
-    let totalFrames = indices.shape[0]
-    var alignmentArray = [Float](repeating: 0.0, count: totalFrames * batchSize)
-
-    for frame in 0 ..< totalFrames {
-      let phonemeIndex: Int = indices[frame].item()
-      alignmentArray[phonemeIndex * totalFrames + frame] = 1.0
-    }
-
-    let alignmentTarget = MLXArray(alignmentArray).reshaped([batchSize, totalFrames])
-    return alignmentTarget.expandedDimensions(axis: 0)
+    // One transfer, with the same [1, padded tokens, frames] layout.
+    // Avoid building an intermediate MLX tensor of repeated indices and
+    // synchronising once per token and again for every output frame.
+    try Task.checkCancellation()
+    let counts = predictedDurations.asArray(Int32.self)
+    let matrix = try DurationAlignment.build(counts, rows: batchSize)
+    let alignment = MLXArray(matrix.values, [batchSize, matrix.frames])
+    return (predictedDurations, alignment.expandedDimensions(axis: 0))
   }
 
   /// Constants used throughout the TTS engine.

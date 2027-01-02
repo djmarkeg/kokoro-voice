@@ -60,4 +60,13 @@ config = json.loads(read('LocalPackages/kokoro-ios/Resources/config.json'))
 assert limit==510 and config['plbert']['max_position_embeddings']==limit+2
 assert [n<=limit for n in [509,510,511]] == [True,True,False]
 assert 'guard !inputIds.isEmpty' in engine
-print('Source contracts, token boundaries, sandbox and 18-voice manifest passed')
+assert config['max_dur'] == 50
+assert 'predictedDurations.asArray(Int32.self)' in engine
+assert 'DurationAlignment.build(counts, rows: batchSize)' in engine
+assert 'indices[frame].item()' not in engine
+assert 'if includeTimestamps, let tokenArray' in engine
+assert 'includeTimestamps: false' in read('Shared/KokoroEngine.swift')
+assert 'CFBundleShortVersionString 1.0.2' in build and '1.0.2-$BUILD-$REVISION' in build
+assert (root / 'LocalPackages/kokoro-ios/Sources/KokoroSwift/TTSEngine/DurationAlignment.swift').is_file()
+assert 'let sampleRate: Double = 24000' in constants
+print('Source contracts, token limits, alignment path, sandbox and 18-voice manifest passed')

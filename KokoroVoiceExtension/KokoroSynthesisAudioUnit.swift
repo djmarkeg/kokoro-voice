@@ -69,7 +69,6 @@ public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit,
 
     /// Maximum SSML segments to process (DoS protection for input)
     /// Separate from buffer's maxChunks which is the internal ring buffer limit
-    private static let maxSSMLSegments = 1000
 
     /// Maximum chunk size for oversized audio splitting (leave 10% headroom)
     /// 9 seconds at 24kHz = 216,000 frames
@@ -306,7 +305,6 @@ public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit,
         firstChunk: DispatchSemaphore
     ) async {
         do {
-            var segmentCount = 0
             var signalled = false
             func signalFirstChunk() {
                 if !signalled {
@@ -316,13 +314,6 @@ public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit,
             }
 
             for segment in segments {
-                // Check SSML segment limit (DoS protection)
-                segmentCount += 1
-                if segmentCount > Self.maxSSMLSegments {
-                    print("KokoroSynthesisAudioUnit: SSML segment limit (\(Self.maxSSMLSegments)) reached, truncating")
-                    break
-                }
-
                 // Check for cancellation
                 try Task.checkCancellation()
 
@@ -348,38 +339,51 @@ public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit,
                 // Check for cancellation before expensive synthesis
                 try Task.checkCancellation()
 
-                // Generate audio
-                let audio = try await KokoroEngine.shared.generateAudio(
-                    text: text,
-                    voiceId: voiceId,
-                    speed: segment.rate
-                )
-
-                // Validate audio samples (replace NaN/Inf with silence)
-                let validated = audio.map { sample -> Float in
-                    if sample.isNaN || sample.isInfinite {
-                        return 0.0
+                var pending = [text]
+                while let part = pending.popLast() {
+                    try Task.checkCancellation()
+                    let audio: [Float]
+                    do {
+                        audio = try await KokoroEngine.shared.generateAudio(
+                            text: part, voiceId: voiceId, speed: segment.rate
+                        )
+                    } catch KokoroEngineError.tooManyTokens {
+                        guard let (left, right) = Self.splitOversizedText(part) else {
+                            throw KokoroEngineError.tooManyTokens
+                        }
+                        pending.append(right)
+                        pending.append(left)
+                        continue
                     }
-                    return sample
-                }
+                    try Task.checkCancellation()
+                    guard !audio.isEmpty else { continue }
 
-                // Split if oversized (prevents poll-wait deadlock for huge segments)
-                if validated.count > Self.maxChunkSize {
-                    // Split into multiple chunks
-                    var offset = 0
-                    while offset < validated.count {
-                        let end = min(offset + Self.maxChunkSize, validated.count)
-                        let chunk = Array(validated[offset..<end])
-                        let shouldContinue = await buffer.enqueue(.audio(chunk))
+                    // Validate audio samples (replace NaN/Inf with silence)
+                    let validated = audio.map { sample -> Float in
+                        if sample.isNaN || sample.isInfinite {
+                            return 0.0
+                        }
+                        return sample
+                    }
+
+                    // Split if oversized (prevents poll-wait deadlock for huge segments)
+                    if validated.count > Self.maxChunkSize {
+                        // Split into multiple chunks
+                        var offset = 0
+                        while offset < validated.count {
+                            let end = min(offset + Self.maxChunkSize, validated.count)
+                            let chunk = Array(validated[offset..<end])
+                            let shouldContinue = await buffer.enqueue(.audio(chunk))
+                            if !shouldContinue { return } // Buffer was reset
+                            signalFirstChunk()
+                            offset = end
+                        }
+                    } else {
+                        // Normal case: enqueue as single chunk
+                        let shouldContinue = await buffer.enqueue(.audio(validated))
                         if !shouldContinue { return } // Buffer was reset
                         signalFirstChunk()
-                        offset = end
                     }
-                } else {
-                    // Normal case: enqueue as single chunk
-                    let shouldContinue = await buffer.enqueue(.audio(validated))
-                    if !shouldContinue { return } // Buffer was reset
-                    signalFirstChunk()
                 }
             }
 
@@ -393,6 +397,29 @@ public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit,
             logger.error("Synthesis failed: \(error.localizedDescription, privacy: .public)")
             buffer.markFailed(error: error)
         }
+    }
+
+    /// Split only after the model's actual phoneme token check rejects input.
+    /// Prefer sentence punctuation near the midpoint, then whitespace, then a
+    /// grapheme boundary for an unusually long unbroken token. Never drop text.
+    private static func splitOversizedText(_ text: String) -> (String, String)? {
+        let chars = Array(text)
+        guard chars.count > 1 else { return nil }
+        let middle = chars.count / 2
+        let lower = max(1, chars.count / 4)
+        let upper = min(chars.count - 1, chars.count - lower)
+        let candidates = lower...upper
+        let sentence = candidates.filter { i in
+            ".!?。！？".contains(chars[i - 1]) && chars[i].isWhitespace
+        }
+        let whitespace = candidates.filter { chars[$0].isWhitespace }
+        let cut = sentence.min(by: { abs($0 - middle) < abs($1 - middle) })
+            ?? whitespace.min(by: { abs($0 - middle) < abs($1 - middle) })
+            ?? middle
+        let left = String(chars[..<cut])
+        let right = String(chars[cut...])
+        guard !left.isEmpty, !right.isEmpty else { return nil }
+        return (left, right)
     }
 
     /// Cancel the current speech request
@@ -628,15 +655,26 @@ public final class KokoroSynthesisAudioUnit: AVSpeechSynthesisProviderAudioUnit,
 
             // Generate speech audio
             do {
-                let audio = try await KokoroEngine.shared.generateAudio(
-                    text: text,
-                    voiceId: voiceId,
-                    speed: segment.rate
-                )
-                allAudio.append(contentsOf: audio)
+                var pending = [text]
+                while let part = pending.popLast() {
+                    try Task.checkCancellation()
+                    do {
+                        let audio = try await KokoroEngine.shared.generateAudio(
+                            text: part, voiceId: voiceId, speed: segment.rate
+                        )
+                        allAudio.append(contentsOf: audio)
+                    } catch KokoroEngineError.tooManyTokens {
+                        guard let (left, right) = Self.splitOversizedText(part) else {
+                            throw KokoroEngineError.tooManyTokens
+                        }
+                        pending.append(right)
+                        pending.append(left)
+                    }
+                }
             } catch {
                 print("KokoroSynthesisAudioUnit: Synthesis error: \(error)")
-                // Continue with other segments
+                withStateLock { _legacySynthesisCompletedEmpty = true }
+                return
             }
         }
 

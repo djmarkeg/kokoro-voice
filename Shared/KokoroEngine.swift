@@ -27,6 +27,7 @@ import MLXUtilsLibrary
 /// Errors that can occur during Kokoro TTS operations
 public enum KokoroEngineError: Error, LocalizedError {
     case modelNotLoaded
+    case tooManyTokens
     case voiceNotFound(String)
     case synthesisError(String)
     case modelLoadError(String)
@@ -35,6 +36,8 @@ public enum KokoroEngineError: Error, LocalizedError {
 
     public var errorDescription: String? {
         switch self {
+        case .tooManyTokens:
+            return "Input exceeds the Kokoro phoneme token limit"
         case .modelNotLoaded:
             return "Kokoro TTS model is not loaded"
         case .voiceNotFound(let voiceId):
@@ -314,6 +317,8 @@ public actor KokoroEngine {
                 speed: speed
             )
             return audioBuffer
+        } catch KokoroTTS.KokoroTTSError.tooManyTokens {
+            throw KokoroEngineError.tooManyTokens
         } catch {
             throw KokoroEngineError.synthesisError(error.localizedDescription)
         }

@@ -135,64 +135,28 @@ public final class StreamingAudioBuffer: @unchecked Sendable {
     /// Enqueue a new chunk. Uses polling for backpressure (never holds lock across await).
     /// Returns false if buffer was reset (caller should stop synthesis).
     public func enqueue(_ chunk: AudioChunk) async -> Bool {
-        // Check chunk limit BEFORE backpressure polling
-        let (currentCount, wasReset) = withLock { (ringCount, isReset) }
-
-        if wasReset { return false }
-
-        if currentCount >= Self.maxChunks {
-            if !hasLoggedSegmentLimit {
-                print("StreamingAudioBuffer: Chunk limit (\(Self.maxChunks)) reached, excess dropped")
-                hasLoggedSegmentLimit = true
-            }
-            return true  // Don't stop synthesis, just drop excess
-        }
-
-        // Poll for buffer space based on frame count (accounting for incoming chunk)
         let incomingFrames = AVAudioFramePosition(chunk.frameCount)
-        while true {
-            let (shouldWait, resetFlag) = withLock {
-                if isReset { return (false, true) }
+        guard incomingFrames > 0 else { return !Task.isCancelled }
+        while !Task.isCancelled {
+            // Check capacity and enqueue atomically. Never discard a full chunk.
+            let result: Int = withLock {
+                if isReset { return -1 }
                 let buffered = totalFramesEnqueued - totalFramesRead
-
-                // Special case: if chunk is larger than max buffer, only wait if buffer non-empty
-                // This prevents deadlock on oversized chunks (which shouldn't happen after
-                // KokoroSynthesisAudioUnit's chunk splitting, but we handle it defensively)
-                if incomingFrames > Self.maxBufferedFrames {
-                    return (buffered > 0, false)
-                }
-
-                // Normal case: check if adding this chunk would exceed max buffer
-                return (buffered + incomingFrames > Self.maxBufferedFrames, false)
+                let fits = incomingFrames > Self.maxBufferedFrames
+                    ? buffered == 0
+                    : buffered + incomingFrames <= Self.maxBufferedFrames
+                guard fits, ringCount < Self.ringCapacity else { return 0 }
+                chunkRing[ringTail] = chunk
+                ringTail = (ringTail + 1) % Self.ringCapacity
+                ringCount += 1
+                totalFramesEnqueued += incomingFrames
+                return 1
             }
-
-            if resetFlag { return false }
-            if !shouldWait { break }
-
-            // Wait outside the lock, then re-check
-            try? await Task.sleep(nanoseconds: 10_000_000) // 10ms
+            if result != 0 { return result == 1 }
+            do { try await Task.sleep(nanoseconds: 10_000_000) }
+            catch { return false }
         }
-
-        // Now enqueue with lock held briefly
-        let enqueued = withLock { () -> Bool in
-            guard !isReset else { return false }
-
-            // If ring is full, drop chunk but don't stop synthesis
-            // (Same behavior as chunk limit - graceful degradation)
-            guard ringCount < Self.ringCapacity else {
-                print("StreamingAudioBuffer: Ring capacity full, chunk dropped")
-                return true  // Return true so caller continues synthesis
-            }
-
-            // Ring enqueue
-            chunkRing[ringTail] = chunk
-            ringTail = (ringTail + 1) % Self.ringCapacity
-            ringCount += 1
-            totalFramesEnqueued += AVAudioFramePosition(chunk.frameCount)
-            return true
-        }
-
-        return enqueued
+        return false
     }
 
     /// Mark synthesis as complete (success)
